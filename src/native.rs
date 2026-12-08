@@ -383,3 +383,48 @@ pub fn set_alpha(view: *mut std::ffi::c_void, a: f32) {
     }
 }
 
+
+// ---------- context menu ----------
+
+thread_local! { static PICKED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) }; }
+
+objc2::define_class!(
+    #[unsafe(super(objc2_foundation::NSObject))]
+    #[thread_kind = objc2::MainThreadOnly]
+    #[name = "MaevMenuTarget"]
+    struct MenuTarget;
+
+    impl MenuTarget {
+        #[unsafe(method(pick:))]
+        fn pick(&self, item: *mut AnyObject) {
+            let tag: isize = unsafe { msg_send![item, tag] };
+            PICKED.set(Some(tag as usize));
+        }
+    }
+);
+
+/// A native menu at (x, y), top-left points in `view`, drawn above the pages. Blocks until it closes;
+/// returns the chosen item's index. Call it outside gpui's event handling (it runs its own event loop).
+pub fn popup_menu(view: *mut std::ffi::c_void, items: &[&str], x: f64, y: f64) -> Option<usize> {
+    let mtm = objc2::MainThreadMarker::new()?;
+    if view.is_null() { return None; }
+    let view = view as *mut AnyObject;
+    let target: objc2::rc::Retained<MenuTarget> = unsafe { msg_send![<MenuTarget as objc2::MainThreadOnly>::alloc(mtm), init] };
+    PICKED.set(None);
+    unsafe {
+        let menu: *mut AnyObject = msg_send![AnyClass::get(c"NSMenu")?, new];
+        let none = objc2_foundation::NSString::from_str("");
+        for (i, t) in items.iter().enumerate() {
+            let title = objc2_foundation::NSString::from_str(t);
+            let item: *mut AnyObject = msg_send![menu, addItemWithTitle: &*title, action: sel!(pick:), keyEquivalent: &*none];
+            let _: () = msg_send![item, setTag: i as isize];
+            let _: () = msg_send![item, setTarget: &*target];
+        }
+        let flipped: Bool = msg_send![view, isFlipped];
+        let b: CGRect = msg_send![view, bounds];
+        let at = CGPoint { x, y: if flipped.as_bool() { y } else { b.size.height - y } };
+        let _: Bool = msg_send![menu, popUpMenuPositioningItem: std::ptr::null_mut::<AnyObject>(), atLocation: at, inView: view];
+        let _: () = msg_send![menu, release];
+    }
+    PICKED.take()
+}

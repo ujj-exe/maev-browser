@@ -43,7 +43,7 @@ const PINNED: [(&str, &str, &str); 3] = [
 ];
 
 #[derive(Default, Clone)]
-struct PageInfo { url: String, title: String, icon: String, loading: bool, back: bool, fwd: bool, audible: bool, edited: bool }
+struct PageInfo { url: String, title: String, icon: String, loading: bool, back: bool, fwd: bool, audible: bool, muted: bool, edited: bool }
 
 #[derive(Default, Clone)]
 struct Download { id: u32, name: String, path: String, received: i64, total: i64, done: bool, canceled: bool }
@@ -52,7 +52,7 @@ struct Download { id: u32, name: String, path: String, received: i64, total: i64
 struct Visit { time: u64, url: String, title: String, icon: String }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Shortcut { NewTab, CloseTab, FocusAddress, Reload, Back, Forward, Tab(usize), Quit, Zoom(i32), Panel }
+enum Shortcut { NewTab, CloseTab, Reopen, FocusAddress, Reload, Back, Forward, Tab(usize), Step(isize), CopyUrl, Find, Print, HardReload, History, Pin, Quit, Zoom(i32), Panel }
 
 /// ⌘-key → browser shortcut (Windows virtual-key codes).
 fn shortcut_for(vk: i32, shift: bool) -> Option<Shortcut> {
@@ -60,6 +60,10 @@ fn shortcut_for(vk: i32, shift: bool) -> Option<Shortcut> {
         (0x54, false) => Shortcut::NewTab, (0x57, false) => Shortcut::CloseTab, (0x4C, false) => Shortcut::FocusAddress,
         (0x52, false) => Shortcut::Reload, (0xDB, false) => Shortcut::Back, (0xDD, false) => Shortcut::Forward,
         (0x51, false) => Shortcut::Quit,
+        // ⌘⇧T reopen, ⌘⇧[ / ⌘⇧] previous / next tab, ⌘⇧C copy the page's address
+        (0x54, true) => Shortcut::Reopen, (0xDB, true) => Shortcut::Step(-1), (0xDD, true) => Shortcut::Step(1), (0x43, true) => Shortcut::CopyUrl,
+        (0x46, false) => Shortcut::Find,
+        (0x50, false) => Shortcut::Print, (0x52, true) => Shortcut::HardReload, (0x59, false) => Shortcut::History, (0x44, false) => Shortcut::Pin,
         // ⌘= / ⌘+ / ⌘- / ⌘0, as Chrome. Zoom(+1 in, -1 out, 0 reset)
         (0xBB | 0x6B, _) => Shortcut::Zoom(1), (0xBD | 0x6D, _) => Shortcut::Zoom(-1), (0x30, false) => Shortcut::Zoom(0),
         (0x31..=0x39, false) => Shortcut::Tab((vk - 0x31) as usize),
@@ -81,6 +85,10 @@ thread_local! {
     static DIRTY: Cell<bool> = const { Cell::new(false) };
     /// URLs pages asked to open in a new window; opened as tabs.
     static POPUPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Links ⌘-clicked or middle-clicked: opened as tabs behind the open one.
+    static BACKGROUND: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// A choice from a tab's right-click menu: (tab, item).
+    static TAB_PICK: Cell<Option<(usize, &'static str)>> = const { Cell::new(None) };
     static AGENT_TAB: Cell<bool> = const { Cell::new(false) };
     /// Downloads this session, in start order; updated by WebKit's download delegate.
     static DOWNLOADS: RefCell<Vec<Download>> = const { RefCell::new(Vec::new()) };
@@ -119,6 +127,9 @@ struct Maev {
     input: Entity<gpui_kit::component::input::InputState>,
     /// Editable address bar.
     addr: Entity<gpui_kit::component::input::InputState>,
+    /// Find in page (⌘F): its field, and whether it's showing.
+    find: Entity<gpui_kit::component::input::InputState>,
+    finding: bool,
     _subs: Vec<Subscription>,
     _pump: Task<()>,
     /// Open Settings section (index into SECTIONS), shown in place of the page.
@@ -147,6 +158,8 @@ struct Maev {
     /// until you open it again. `used`: when you last looked at it (unix secs).
     asleep: Vec<Option<PageInfo>>,
     used: Vec<u64>,
+    /// Addresses of closed tabs, newest last, for ⌘⇧T.
+    closed: Vec<String>,
     /// Last check for tabs to put to sleep.
     swept: u64,
     /// The agent whose chat fills the page area (opened from the sidebar's Agents); chats are not tabs.
@@ -413,6 +426,16 @@ impl Maev {
             Ev::Change { .. } => v.fill_in(addr, window, cx),
             _ => {}
         });
+        let find = cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx).placeholder("Find in page"));
+        let find_sub = cx.subscribe_in(&find, window, |v: &mut Self, f, ev: &Ev, window, _cx| {
+            let text = f.read(_cx).value().to_string();
+            match ev {
+                Ev::Focus => native::take_keys(native::content_view(window)),
+                Ev::Change => if let Some(b) = v.page_browser() { b.find(&text, false) },
+                Ev::PressEnter { shift, .. } => if let Some(b) = v.page_browser() { b.find(&text, *shift) },
+                _ => {}
+            }
+        });
         let hist_q = cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx).placeholder("Search history"));
         let hist_sub = cx.subscribe_in(&hist_q, window, |_: &mut Self, _, ev: &Ev, window, cx| match ev {
             Ev::Focus => native::take_keys(native::content_view(window)),
@@ -448,11 +471,11 @@ impl Maev {
         if home { input.update(cx, |i, cx| i.focus(window, cx)); }
         Self::fetch_pinned(cx);
         let mut this = Self { tabs: vec![None], active: 0, favicons: vec![None; PINNED.len()], icons: HashMap::new(),
-            focus: cx.focus_handle(), anim: None, ask: false, input, addr, _subs: { let mut s = vec![sub, addr_sub, hist_sub, reply_sub, quit]; s.extend(vsubs); s }, _pump: pump,
+            focus: cx.focus_handle(), anim: None, ask: false, input, addr, find, finding: false, _subs: { let mut s = vec![sub, addr_sub, find_sub, hist_sub, reply_sub, quit]; s.extend(vsubs); s }, _pump: pump,
             settings: None, engine: ENGINES.iter().position(|e| e.0 == pref("search").trim()).unwrap_or(0),
             restore: pref("restore").trim() != "0", top_tabs: pref("top_tabs").trim() == "1", session: String::new(),
             history: load_history(), addr_typed: String::new(), addr_fill: None, panel: false, float: None, bar_shut: None, drive_tab: None, agent_url: String::new(), seen: HashMap::new(), hist_q, cleared: [false; 3],
-            tasks: runner::load_all(pref("ask_first").trim() != "0"), tab_task: vec![None], asleep: vec![None], used: vec![now_secs()], swept: 0, chat: None, live: 0, live_at: (16., 16.), live_drag: None, ask_first: pref("ask_first").trim() != "0", reply,
+            tasks: runner::load_all(pref("ask_first").trim() != "0"), tab_task: vec![None], asleep: vec![None], used: vec![now_secs()], closed: Vec::new(), swept: 0, chat: None, live: 0, live_at: (16., 16.), live_drag: None, ask_first: pref("ask_first").trim() != "0", reply,
             open_steps: Default::default(), steps_scroll: ScrollHandle::new(), seen_steps: 0,
             clock: Default::default(), toasts: Default::default(), slide: Default::default(), slide_for: String::new(),
             toggle: blocks::Toggle::new(pref("ask_first").trim() != "0"), roll_timer: Default::default(), roll_ctx: Default::default(), ctx_shown: 0.,
@@ -547,6 +570,7 @@ impl Maev {
         self.active = i;
         self.chat = None;
         self.settings = None;
+        self.finding = false;
         if let Some(p) = self.asleep[i].take() { return self.open_url(&p.url, window, cx); } // wake: a fresh page
         DIRTY.set(true); // re-save the session with the new active tab
         let url = self.info(self.cur()).url;
@@ -619,6 +643,7 @@ impl Maev {
         self.tab_task.remove(i);
         self.asleep.remove(i);
         self.used.remove(i);
+        if let Some(u) = self.tab_url(i) { self.closed.push(u); if self.closed.len() > 20 { self.closed.remove(0); } }
         if let Some(b) = self.tabs.remove(i) {
             PAGES.with_borrow_mut(|p| p.remove(&b.identifier()));
             b.close();
@@ -711,6 +736,77 @@ impl Maev {
         })))
     }
 
+    /// A tab's address, awake or asleep; None for a start-page tab.
+    fn tab_url(&self, i: usize) -> Option<String> {
+        let live = self.tabs.get(i).map(|t| self.info(t.as_ref()).url).filter(|u| !u.is_empty());
+        live.or_else(|| self.asleep.get(i).cloned().flatten().map(|p| p.url))
+    }
+
+    fn reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(u) = self.closed.pop() else { return };
+        if !self.home() { self.new_tab(window, cx); }
+        self.open_url(&u, window, cx);
+    }
+
+    fn toggle_mute(&mut self, i: usize) {
+        let Some(Some(b)) = self.tabs.get(i) else { return };
+        let on = !self.info(Some(b)).muted;
+        b.set_muted(on);
+        page(b.identifier(), |p| p.muted = on);
+    }
+
+    /// Opens a link as a sleeping tab at the end: it loads when you open it.
+    fn background_tab(&mut self, url: String) {
+        self.tabs.push(None);
+        self.tab_task.push(None);
+        self.used.push(now_secs());
+        self.asleep.push(Some(PageInfo { title: domain(&url).to_string(), url, ..Default::default() }));
+        DIRTY.set(true);
+    }
+
+    fn close_others(&mut self, keep: usize, window: &mut Window, cx: &mut Context<Self>) {
+        for j in (0..self.tabs.len()).rev() { if j != keep { self.close_tab(j, window, cx); } } // high to low, so lower indices stay put
+    }
+
+    /// Right-click on a tab: a native menu, so it draws above the pages. It runs its own event loop,
+    /// so it opens from the main queue, outside gpui's event handling; the choice comes back through the pump.
+    fn open_tab_menu(&self, i: usize, at: Point<Pixels>, window: &Window) {
+        let url = self.tab_url(i).is_some();
+        let sound = self.tabs.get(i).cloned().flatten().map(|b| self.info(Some(&b))).filter(|p| p.audible || p.muted);
+        let mut items: Vec<&'static str> = vec![];
+        if url { items.extend(["Duplicate", "Copy link"]); }
+        if let Some(p) = sound { items.push(if p.muted { "Unmute tab" } else { "Mute tab" }); }
+        if self.tabs.len() > 1 { items.push("Close other tabs"); }
+        items.push("Close tab");
+        let view = native::content_view(window) as usize;
+        let (x, y) = (f32::from(at.x) as f64, f32::from(at.y) as f64);
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            if let Some(k) = native::popup_menu(view as *mut _, &items, x, y) { TAB_PICK.set(Some((i, items[k]))); DIRTY.set(true); }
+        });
+    }
+
+    fn tab_action(&mut self, i: usize, act: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if i >= self.tabs.len() { return; }
+        match act {
+            "Duplicate" => if let Some(u) = self.tab_url(i) { self.new_tab(window, cx); self.open_url(&u, window, cx); },
+            "Copy link" => if let Some(u) = self.tab_url(i) {
+                cx.write_to_clipboard(ClipboardItem::new_string(u));
+                self.toasts.push("check", "Link copied".into(), String::new(), None);
+            },
+            "Mute tab" | "Unmute tab" => self.toggle_mute(i),
+            "Close other tabs" => self.close_others(i, window, cx),
+            "Close tab" => self.close_tab(i, window, cx),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finding = false;
+        if let Some(b) = self.page_browser() { window.focus(&self.focus, cx); b.focus(); }
+        cx.notify();
+    }
+
     fn shortcut(&mut self, sc: Shortcut, window: &mut Window, cx: &mut Context<Self>) {
         let b = self.cur().cloned();
         match sc {
@@ -720,10 +816,25 @@ impl Maev {
             Shortcut::Reload => if let Some(b) = b { b.reload() },
             Shortcut::Back => if let Some(b) = b { b.go_back() },
             Shortcut::Forward => if let Some(b) = b { b.go_forward() },
+            Shortcut::Reopen => self.reopen(window, cx),
+            Shortcut::Print => if let Some(b) = self.page_browser() { b.print() },
+            Shortcut::HardReload => if let Some(b) = b { b.reload_fresh() },
+            Shortcut::History => { self.settings = Some(1); window.focus(&self.focus, cx); self.sync_size(window); cx.notify(); }
+            Shortcut::Pin => self.toggle_pin(cx),
+            Shortcut::Step(d) => { let n = self.tabs.len() as isize; self.activate((self.active as isize + d).rem_euclid(n) as usize, window, cx) }
+            Shortcut::CopyUrl => {
+                let url = self.info(b.as_ref()).url;
+                if !url.is_empty() { cx.write_to_clipboard(ClipboardItem::new_string(url)); self.toasts.push("check", "Link copied".into(), String::new(), None); cx.notify(); }
+            }
+            Shortcut::Find => if self.page_browser().is_some() {
+                self.finding = true;
+                self.find.update(cx, |f, cx| { f.focus(window, cx); f.select_all(window, cx); });
+                cx.notify();
+            },
             Shortcut::Tab(n) => self.activate(if n == 8 { self.tabs.len() - 1 } else { n }, window, cx),
             Shortcut::Quit => cx.quit(),
             Shortcut::Panel => self.toggle_panel(window, cx),
-            Shortcut::Zoom(d) => if let Some(b) = self.page_browser() { b.zoom(d) },
+            Shortcut::Zoom(d) => if let Some(b) = self.page_browser() { b.zoom(d); cx.notify(); },
         }
     }
 
@@ -797,6 +908,7 @@ impl Maev {
                 // The page has the keyboard now: take gpui's focus off the address bar (or any field), so clicking
                 // it again asks for the keys back (else typing there went into the page).
                 window.focus(&self.focus, cx);
+                self.finding = false; // clicking the page dismisses find
                 let hit = self.split.iter().copied().find(|&j| self.tabs[j].as_ref().is_some_and(|b| b.identifier() == id));
                 if let Some(j) = hit.filter(|&j| j != self.active) { self.activate(j, window, cx); }
             }
@@ -804,6 +916,8 @@ impl Maev {
             // A link from another app: come to the front (macOS no longer does it for us). Page popups: already in front.
             if !links.is_empty() { cx.activate(true); window.activate_window(); }
             for url in links { self.new_tab(window, cx); self.open_url(&url, window, cx); }
+            if let Some((i, act)) = TAB_PICK.take() { self.tab_action(i, act, window, cx); }
+            for url in BACKGROUND.take() { self.background_tab(url); cx.notify(); }
             if AGENT_TAB.take() {
                 self.new_tab(window, cx);
                 self.tabs[self.active] = Some(web::new_tab("about:blank", native::content_view(window)));
@@ -1213,11 +1327,17 @@ impl gpui_kit::Render for Maev {
                     (false, None) => icon("globe", ui::muted()).into_any_element(),
                 })
                 .child(div().flex_1().truncate().child(title.clone()))
+                .when_some(b.as_ref().map(|b| self.info(Some(b))).filter(|p| p.audible || p.muted), |d, p| d
+                    .child(div().id(("mute", i)).size(px(20.)).rounded(px(5.)).flex().items_center().justify_center().hover(|d| d.bg(ui::press()))
+                        .child(Icon::empty().path(if p.muted { "icons/volume-x.svg" } else { "icons/volume-2.svg" }).size_3p5().text_color(ui::muted()))
+                        .on_click(cx.listener(move |v, _, _, cx| { cx.stop_propagation(); v.toggle_mute(i); cx.notify(); }))))
                 .child(div().id(("close", i)).size(px(20.)).rounded(px(5.)).flex().items_center().justify_center()
                     .invisible().group_hover("tab", |d| d.visible()).hover(|d| d.bg(ui::press()))
                     .child(Icon::empty().path("icons/x.svg").size_3p5().text_color(ui::muted()))
                     .on_click(cx.listener(move |v, _, window, cx| { cx.stop_propagation(); v.close_tab(i, window, cx); })))
                 .on_click(cx.listener(move |v, _, window, cx| v.activate(i, window, cx)))
+                .on_mouse_down(MouseButton::Middle, cx.listener(move |v, _, window, cx| v.close_tab(i, window, cx)))
+                .on_mouse_down(MouseButton::Right, cx.listener(move |v, e: &MouseDownEvent, window, cx| { cx.stop_propagation(); v.open_tab_menu(i, e.position, window); }))
                 // Drag a tab onto another to move it there.
                 .on_drag(TabDrag(i, drag_title), |d, _, _, cx| cx.new(|_| d.clone()))
                 .drag_over::<TabDrag>(|s, _, _, _| s.bg(ui::hover_strong()))
@@ -1334,6 +1454,14 @@ impl gpui_kit::Render for Maev {
                 .child(icon("search", ui::muted()))
                 .child(if self.settings.is_some() { div().flex_1().text_color(ui::muted()).child("Settings").into_any_element() }
                     else { div().flex_1().child(Input::new(&self.addr).appearance(false)).into_any_element() }))
+            .when(self.finding && live, |d| d.child(div().id("find").w(px(240.)).h(px(30.)).pl_2p5().pr_1().rounded(px(8.)).bg(ui::hover())
+                .flex().items_center().gap_1p5().text_sm().text_color(ui::text())
+                .capture_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| if e.keystroke.key == "escape" { cx.stop_propagation(); v.close_find(window, cx) }))
+                .child(div().flex_1().child(Input::new(&self.find).appearance(false)))
+                .when(!web::found(), |d| d.child(div().flex_none().text_xs().text_color(ui::muted()).child("No matches")))
+                .child(div().id("find-x").size(px(22.)).flex_none().rounded(px(6.)).flex().items_center().justify_center()
+                    .hover(|d| d.bg(ui::hover_strong())).child(icon("x", ui::muted()))
+                    .on_click(cx.listener(|v, _, window, cx| v.close_find(window, cx))))))
             .child(div().size(px(30.)).flex().items_center().justify_center().child(icon("shield-check", rgb(ui::BLUE))))
             .when_some(self.agent_tab().filter(|_| self.chat.is_none() && self.settings.is_none()), |d, k| {
                 let t = self.tasks[k].clone();
@@ -1344,6 +1472,10 @@ impl gpui_kit::Render for Maev {
                     .child(if running { format!("{} is working", t.title) } else { format!("Open {}", t.title) })
                     .on_click(cx.listener(move |v, _, window, cx| v.open_task(k, window, cx))))
             })
+            .when_some(self.page_browser().map(|b| b.zoom_level()).filter(|z| live && (z - 1.).abs() > 0.01), |d, z| d
+                .child(div().id("zoom").h(px(26.)).px_2().rounded(px(8.)).bg(ui::hover()).flex().items_center().text_xs().text_color(ui::text())
+                    .cursor_pointer().hover(|d| d.bg(ui::hover_strong())).child(format!("{:.0}%", z * 100.))
+                    .on_click(cx.listener(|v, _, _, cx| { if let Some(b) = v.page_browser() { b.zoom(0); } cx.notify(); }))))
             .when(live && cur.url.starts_with("http"), |d| {
                 let pinned = self.pins.iter().any(|p| p.0 == cur.url);
                 d.child(div().id("pin").size(px(30.)).rounded(px(8.)).flex().items_center().justify_center().cursor_pointer()
@@ -1465,7 +1597,7 @@ impl gpui_kit::Render for Maev {
             .capture_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
                 let k = &e.keystroke;
                 if !k.modifiers.platform || k.modifiers.control || k.modifiers.alt { return; }
-                let vk = match k.key.as_str() { "[" => 0xDB, "]" => 0xDD, "=" | "+" => 0xBB, "-" => 0xBD, s if s.len() == 1 => s.as_bytes()[0].to_ascii_uppercase() as i32, _ => return };
+                let vk = match k.key.as_str() { "[" | "{" => 0xDB, "]" | "}" => 0xDD, "=" | "+" => 0xBB, "-" => 0xBD, s if s.len() == 1 => s.as_bytes()[0].to_ascii_uppercase() as i32, _ => return };
                 if let Some(sc) = shortcut_for(vk, k.modifiers.shift) { cx.stop_propagation(); v.shortcut(sc, window, cx); }
             }))
             .bg(ui::wash())
@@ -1579,8 +1711,8 @@ impl Maev {
                 .child(setting("Updates", "Maev checks GitHub every hour. Check now looks right away.")
                     .child(div().flex_none().flex().items_center().gap_3()
                         .child(div().text_sm().text_color(ui::muted()).child(update::status()))
-                        .child(button(("check-updates", 0), "Check now")
-                            .on_click(cx.listener(|_, _, _, cx| { update::check_now(); cx.notify(); }))))))
+                        .when(update::installed(), |d| d.child(button(("check-updates", 0), "Check now")
+                            .on_click(cx.listener(|_, _, _, cx| { update::check_now(); cx.notify(); })))))))
                 .child(import_card)
                 .into_any_element(),
             1 => {
@@ -2406,6 +2538,9 @@ impl Maev {
                 })
                 .child(div().flex_1())
                 .child(self.picker(false, cx)))
+            .when_some(self.closed.last(), |d, u| d.child(div().id("reopen").mt_8().flex().items_center().gap_1p5().text_sm().text_color(ui::muted())
+                .cursor_pointer().hover(|d| d.text_color(ui::text())).child(icon("rotate-ccw", ui::muted())).child(format!("Reopen {}", domain(u)))
+                .on_click(cx.listener(|v, _, window, cx| v.reopen(window, cx)))))
     }
 }
 

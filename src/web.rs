@@ -56,6 +56,10 @@ thread_local! {
     static RULES: RefCell<Vec<Retained<WKContentRuleList>>> = const { RefCell::new(Vec::new()) };
 }
 
+thread_local! { static FOUND: Cell<bool> = const { Cell::new(true) }; }
+/// The last find in page had a match.
+pub fn found() -> bool { FOUND.get() }
+
 fn mtm() -> MainThreadMarker { MainThreadMarker::new().expect("WebKit is main-thread only") }
 fn ns(s: &str) -> Retained<NSString> { NSString::from_str(s) }
 fn id_of(wv: &WKWebView) -> Option<i32> { TABS.with_borrow(|t| t.iter().find(|(_, v)| std::ptr::eq(&***v, wv)).map(|(k, _)| *k)) }
@@ -85,6 +89,28 @@ impl Tab {
     pub fn zoom(&self, d: i32) {
         let z = unsafe { self.wv.pageZoom() };
         unsafe { self.wv.setPageZoom(match d { 1 => (z * 1.1).min(3.), -1 => (z / 1.1).max(0.3), _ => 1. }) };
+    }
+    /// Reload skipping the cache, for a site that got stuck.
+    pub fn reload_fresh(&self) { unsafe { self.wv.reloadFromOrigin() }; }
+    pub fn zoom_level(&self) -> f64 { unsafe { self.wv.pageZoom() } }
+    /// shortcut: WebKit's private _setPageMuted: (no public tab mute); does nothing if a WebKit lacks it.
+    pub fn set_muted(&self, on: bool) {
+        if self.wv.respondsToSelector(sel!(_setPageMuted:)) { let _: () = unsafe { msg_send![&*self.wv, _setPageMuted: on as usize] }; }
+    }
+    /// The system print dialog (also Save as PDF), as a sheet on the window.
+    pub fn print(&self) {
+        let Some(w) = self.wv.window() else { return };
+        let op = unsafe { self.wv.printOperationWithPrintInfo(&NSPrintInfo::sharedPrintInfo()) };
+        if let Some(v) = op.view() { v.setFrame(self.wv.bounds()); } // WebKit prints a blank page without a frame
+        unsafe { op.runOperationModalForWindow_delegate_didRunSelector_contextInfo(&w, None, None, std::ptr::null_mut()) };
+    }
+    /// Highlights the next (or previous) match for `text`, wrapping; `found()` says whether there was one.
+    pub fn find(&self, text: &str, back: bool) {
+        if text.is_empty() { return FOUND.set(true); }
+        let cfg = unsafe { WKFindConfiguration::new(mtm()) };
+        unsafe { cfg.setBackwards(back); cfg.setWraps(true); }
+        let done = RcBlock::new(|r: std::ptr::NonNull<WKFindResult>| { FOUND.set(unsafe { r.as_ref().matchFound() }); crate::DIRTY.set(true); });
+        unsafe { self.wv.findString_withConfiguration_completionHandler(&NSString::from_str(text), Some(&cfg), &done) };
     }
     /// Gives the page the keyboard.
     pub fn focus(&self) {
@@ -361,7 +387,7 @@ pub fn watch_keys() {
             unsafe { NSApplication::sharedApplication(mtm()).sendAction_to_from(action, None, None) };
             return std::ptr::null_mut();
         }
-        let vk = match k.as_str() { "[" => 0xDB, "]" => 0xDD, "=" | "+" => 0xBB, "-" => 0xBD, s if s.len() == 1 => s.as_bytes()[0].to_ascii_uppercase() as i32, _ => return ev.as_ptr() };
+        let vk = match k.as_str() { "[" | "{" => 0xDB, "]" | "}" => 0xDD, "=" | "+" => 0xBB, "-" => 0xBD, s if s.len() == 1 => s.as_bytes()[0].to_ascii_uppercase() as i32, _ => return ev.as_ptr() };
         let Some(sc) = crate::shortcut_for(vk, shift) else { return ev.as_ptr() };
         crate::SHORTCUTS.with_borrow_mut(|s| s.push(sc));
         crate::DIRTY.set(true);
@@ -437,7 +463,8 @@ define_class!(
             if !web {}
             else if agent_tab().is_some_and(|a| std::ptr::eq(&*a.wv, wv)) { unsafe { wv.loadRequest(&req) }; }
             else if let Some(u) = req.URL().and_then(|u| u.absoluteString()) {
-                crate::POPUPS.with_borrow_mut(|p| p.push(u.to_string()));
+                let bg = unsafe { action.modifierFlags() }.contains(NSEventModifierFlags::Command) || unsafe { action.buttonNumber() } == 2;
+                (if bg { &crate::BACKGROUND } else { &crate::POPUPS }).with_borrow_mut(|p| p.push(u.to_string()));
                 crate::DIRTY.set(true);
             }
             None
@@ -495,6 +522,14 @@ define_class!(
             let main = unsafe { action.targetFrame() }.is_some_and(|f| unsafe { f.isMainFrame() });
             let doc = |u: Option<Retained<NSURL>>| u.and_then(|u| u.absoluteString()).map(|s| s.to_string().split('#').next().unwrap_or("").to_string());
             let jump = doc(unsafe { action.request() }.URL()) == doc(unsafe { wv.URL() }) && unsafe { action.request() }.URL().is_some_and(|u| u.fragment().is_some());
+            let bg = unsafe { action.modifierFlags() }.contains(NSEventModifierFlags::Command) || unsafe { action.buttonNumber() } == 2;
+            let link = unsafe { action.navigationType() } == WKNavigationType::LinkActivated;
+            let http = unsafe { action.request() }.URL().and_then(|u| u.absoluteString()).map(|s| s.to_string()).filter(|s| s.starts_with("http"));
+            if bg && link && !agent_tab().is_some_and(|a| std::ptr::eq(&*a.wv, wv)) && let Some(u) = http {
+                crate::BACKGROUND.with_borrow_mut(|b| b.push(u));
+                crate::DIRTY.set(true);
+                return decide.call((WKNavigationActionPolicy::Cancel,));
+            }
             if main && !download && !jump { if let Some(id) = id_of(wv) { LOADS.with_borrow_mut(|l| l.entry(id).or_default().2 += 1); } }
             decide.call((if download { WKNavigationActionPolicy::Download } else { WKNavigationActionPolicy::Allow },));
         }
