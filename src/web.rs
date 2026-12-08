@@ -264,43 +264,50 @@ pub fn set_cookies(list: &[crate::import::Cookie]) -> usize {
 
 // ---------- shield ----------
 
-/// Compiles the block lists into WebKit content rules once (cached by WebKit across launches), then
-/// adds them to every page. WebKit blocks requests and hides elements itself, before they load.
+/// Adds the block lists to every page as WebKit content rules. WebKit keeps compiled lists across launches,
+/// so the lists are only converted (seconds of CPU, ~80 MB while it runs) when they change.
 fn load_rules(on: bool) {
+    let Some(store) = (unsafe { WKContentRuleListStore::defaultStore(mtm()) }) else { return };
+    let prefix = crate::shield::prefix();
+    let store2 = store.clone();
+    let have = RcBlock::new(move |ids: *mut NSArray<NSString>| {
+        let ids: Vec<String> = unsafe { ids.as_ref() }.map(|a| a.iter().map(|i| i.to_string()).collect()).unwrap_or_default();
+        // Drop compiled sets from older versions of the lists.
+        for id in ids.iter().filter(|i| i.starts_with("maev-shield") && !i.starts_with(&prefix)) {
+            unsafe { store2.removeContentRuleListForIdentifier_completionHandler(Some(&ns(id)), Some(&RcBlock::new(|_: *mut NSError| {}))) };
+        }
+        let cached: Vec<String> = ids.into_iter().filter(|i| i.starts_with(&prefix)).collect();
+        // ponytail: a compile cut off half way leaves some chunks missing until the lists next change.
+        if cached.is_empty() { return compile_rules(on); }
+        for id in cached {
+            let found = RcBlock::new(move |list: *mut WKContentRuleList, _e: *mut NSError| use_rules(list, on));
+            unsafe { store2.lookUpContentRuleListForIdentifier_completionHandler(Some(&ns(&id)), Some(&found)) };
+        }
+    });
+    unsafe { store.getAvailableContentRuleListIdentifiers(Some(&have)) };
+}
+
+/// First launch, or the lists changed: convert them off the main thread, then let WebKit compile and keep them.
+fn compile_rules(on: bool) {
     std::thread::spawn(move || {
         let chunks = crate::shield::rule_chunks();
         dispatch2::DispatchQueue::main().exec_async(move || {
             let Some(store) = (unsafe { WKContentRuleListStore::defaultStore(mtm()) }) else { return };
-            // Drop compiled sets from older versions of the lists.
-            let keep: Vec<String> = chunks.iter().map(|(id, _)| id.clone()).collect();
-            let store3 = store.clone();
-            let old = RcBlock::new(move |ids: *mut NSArray<NSString>| {
-                let Some(ids) = (unsafe { ids.as_ref() }) else { return };
-                for id in ids.iter().filter(|i| { let i = i.to_string(); i.starts_with("maev-shield") && !keep.contains(&i) }) {
-                    unsafe { store3.removeContentRuleListForIdentifier_completionHandler(Some(&id), Some(&RcBlock::new(|_: *mut NSError| {}))) };
-                }
-            });
-            unsafe { store.getAvailableContentRuleListIdentifiers(Some(&old)) };
             for (id, json) in chunks {
-                let done = move |list: *mut WKContentRuleList, err: *mut NSError| {
+                let done = RcBlock::new(move |list: *mut WKContentRuleList, err: *mut NSError| {
                     if let Some(e) = unsafe { err.as_ref() } { eprintln!("shield: {}", e.localizedDescription()); }
-                    let Some(list) = (unsafe { list.as_ref() }) else { return };
-                    RULES.with_borrow_mut(|r| r.push(list.retain()));
-                    if on { add_rules(list, true); }
-                };
-                let done = RcBlock::new(done);
-                let id2 = ns(&id);
-                let json = ns(&json);
-                let store2 = store.clone();
-                // Compiled lists are kept by WebKit: compile only when this version isn't there yet.
-                let found = RcBlock::new(move |list: *mut WKContentRuleList, _e: *mut NSError| {
-                    if list.is_null() { unsafe { store2.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(Some(&id2), Some(&json), Some(&done)) }; }
-                    else { done.call((list, std::ptr::null_mut())) }
+                    use_rules(list, on);
                 });
-                unsafe { store.lookUpContentRuleListForIdentifier_completionHandler(Some(&ns(&id)), Some(&found)) };
+                unsafe { store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(Some(&ns(&id)), Some(&ns(&json)), Some(&done)) };
             }
         });
     });
+}
+
+fn use_rules(list: *mut WKContentRuleList, on: bool) {
+    let Some(list) = (unsafe { list.as_ref() }) else { return };
+    RULES.with_borrow_mut(|r| r.push(list.retain()));
+    if on { add_rules(list, true); }
 }
 
 fn add_rules(list: &WKContentRuleList, on: bool) {

@@ -1,4 +1,4 @@
-//! The ⌃⌥ prompt bar: rises out of the bottom edge of the page (a small window attached to Maev's). What you type goes to Maev's ongoing conversation
+//! The ⌃⌥ prompt bar: a floating bar that rises just above the bottom edge of the page (a small window attached to Maev's). What you type goes to Maev's ongoing conversation
 //! (so it remembers what happened before), with the page you're on; Maev's browser tools act on that tab.
 //! Shows only the latest answer, what Maev is doing, and any approval it needs.
 
@@ -8,15 +8,19 @@ use gpui_kit::{prelude::*, *};
 use std::{cell::Cell, rc::Rc, time::Instant};
 
 pub const W: f32 = 640.;
-/// Room above and beside the bar for its shadow; its bottom sits on the page's bottom edge.
+/// Room above and beside the bar for its shadow.
 const PAD: f32 = 16.;
+/// Gap between the bar and the page's bottom edge: it floats.
+const GAP: f32 = 14.;
 /// The window's height before the bar is measured: just the prompt row.
-pub const H: f32 = 56. + PAD;
+pub const H: f32 = 56. + PAD + GAP;
 
 pub struct Bar {
     maev: WeakEntity<Maev>,
     input: Entity<InputState>,
     born: Instant,
+    /// Set when closing: the bar plays its exit, then the window goes.
+    leaving: Option<Instant>,
     /// The bar's measured height (set while painting) and the window height last applied.
     measured: Rc<Cell<f32>>,
     fit: f32,
@@ -38,7 +42,7 @@ impl Bar {
         });
         let obs = cx.observe(&maev, |_, _, cx| cx.notify());
         let since = maev.read(cx).tasks[0].state().steps.len();
-        Self { maev: maev.downgrade(), input, born: Instant::now(), measured: Rc::new(Cell::new(0.)), fit: H, since, chord: false, _subs: vec![sub, obs] }
+        Self { maev: maev.downgrade(), input, born: Instant::now(), leaving: None, measured: Rc::new(Cell::new(0.)), fit: H, since, chord: false, _subs: vec![sub, obs] }
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -47,9 +51,8 @@ impl Bar {
         if !text.is_empty() && m.update(cx, |m, cx| m.ask_bar(&text, cx)) { self.input.update(cx, |i, cx| i.set_value("", window, cx)); }
     }
 
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.remove_window();
-        if let Some(m) = self.maev.upgrade() { m.update(cx, |m, cx| m.bar_closed(cx)); }
+    pub fn close(&mut self, window: &mut Window, _: &mut Context<Self>) {
+        if self.leaving.is_none() { self.leaving = Some(Instant::now()); window.refresh(); }
     }
 }
 
@@ -71,12 +74,23 @@ impl Render for Bar {
         let running = st.running;
         drop(st);
 
-        // Entrance: rises out of the page's bottom edge. While Maev works the spinner turns.
+        // Entrance: floats up from the page's bottom edge, fading in. While Maev works the spinner turns.
         let t = (self.born.elapsed().as_secs_f32() / 0.38).min(1.);
-        let e = 1. - (1. - t).powi(3);
-        if t < 1. || running { window.request_animation_frame(); }
+        let mut e = 1. - (1. - t).powi(3);
+        // Exit: sinks and fades the way it came, a bit quicker.
+        if let Some(l) = self.leaving {
+            let k = (l.elapsed().as_secs_f32() / 0.2).min(1.);
+            e = e.min(1. - k * k);
+            if k >= 1. {
+                window.remove_window();
+                let m = self.maev.clone();
+                cx.defer(move |cx| { if let Some(m) = m.upgrade() { m.update(cx, |m, cx| m.bar_closed(cx)); } });
+                return div();
+            }
+        }
+        if t < 1. || running || self.leaving.is_some() { window.request_animation_frame(); }
         // Fit the window to the bar, bottom edge fixed (measured last frame).
-        let want = self.measured.get() + PAD;
+        let want = self.measured.get() + PAD + GAP;
         if self.measured.get() > 0. && (want - self.fit).abs() > 0.5 {
             self.fit = want;
             // After this frame: a resize during drawing is dropped by gpui, which then draws at the old size.
@@ -92,8 +106,8 @@ impl Render for Bar {
         let measured = self.measured.clone();
         let t2 = task.clone();
 
-        let rise = (1. - e) * (self.measured.get().max(56.) + 8.);
-        div().size_full().pt(px(PAD)).px(px(PAD)).flex().flex_col().justify_end().overflow_hidden()
+        let rise = (1. - e) * 24.;
+        div().size_full().pt(px(PAD)).px(px(PAD)).pb(px(GAP)).flex().flex_col().justify_end().overflow_hidden()
             .on_key_down(cx.listener(|b, e: &KeyDownEvent, window, cx| { b.chord = false; if e.keystroke.key == "escape" { b.close(window, cx) } }))
             .on_modifiers_changed(cx.listener(|b, e: &ModifiersChangedEvent, window, cx| {
                 let m = e.modifiers;
@@ -101,8 +115,8 @@ impl Render for Bar {
                 else if !(m.control || m.alt || m.shift || m.platform) && std::mem::take(&mut b.chord) { b.close(window, cx); }
                 else if m.shift || m.platform { b.chord = false; }
             }))
-            .child((div().relative().top(px(rise)).w_full().flex().flex_col().rounded_t(px(18.)).bg(ui::card())
-                    .border_1().border_b_0().border_color(ui::hairline()).overflow_hidden().flex_none())
+            .child((div().relative().top(px(rise)).opacity(e).w_full().flex().flex_col().rounded(px(22.)).bg(ui::card())
+                    .border_1().border_color(ui::hairline()).shadow_lg().overflow_hidden().flex_none())
                 .child(canvas(move |b, window, _| {
                     let h = f32::from(b.size.height);
                     if (measured.get() - h).abs() > 0.5 { measured.set(h); window.request_animation_frame(); }

@@ -17,6 +17,12 @@ const CHUNK: usize = 50_000;
 /// lists, so WebKit's compiled copy is reused until they do. Takes a second or two: call off the main thread.
 pub fn rule_chunks() -> Vec<(String, String)> { chunks(&LISTS) }
 
+/// Every chunk id of the current lists starts with this; WebKit's cached copy is current if it has any.
+pub fn prefix() -> String { prefix_of(&LISTS) }
+
+// "s2": the rule set changed shape; a new id makes WebKit compile it instead of reusing the cached one.
+fn prefix_of(lists: &[&str]) -> String { format!("maev-shield-s2-{}-", lists.iter().map(|l| l.len()).sum::<usize>()) }
+
 fn chunks(lists: &[&str]) -> Vec<(String, String)> {
     let mut set = FilterSet::new(true); // debug mode keeps the rule text the conversion needs
     for l in lists { set.add_filter_list(l.to_string(), ParseOptions::default()); }
@@ -27,10 +33,9 @@ fn chunks(lists: &[&str]) -> Vec<(String, String)> {
     let rules: Vec<serde_json::Value> = rules.iter().filter_map(|r| serde_json::to_value(r).ok())
         .filter(|r| r["action"]["type"] != "css-display-none" || r["trigger"].get("if-domain").is_some())
         .collect();
-    let version = lists.iter().map(|l| l.len()).sum::<usize>();
-    // "s2": the rule set changed shape; a new id makes WebKit compile it instead of reusing the cached one.
+    let prefix = prefix_of(lists);
     rules.chunks(CHUNK).enumerate()
-        .filter_map(|(i, c)| Some((format!("maev-shield-s2-{version}-{i}"), serde_json::to_string(c).ok()?)))
+        .filter_map(|(i, c)| Some((format!("{prefix}{i}"), serde_json::to_string(c).ok()?)))
         .collect()
 }
 
@@ -38,6 +43,7 @@ fn chunks(lists: &[&str]) -> Vec<(String, String)> {
 fn shield_rules() {
     let c = chunks(&["||doubleclick.net^\n##.cookie-banner\nexample.com##.promo"]);
     assert_eq!(c.len(), 1);
+    assert!(c[0].0.starts_with(&prefix_of(&["||doubleclick.net^\n##.cookie-banner\nexample.com##.promo"])));
     let json = &c[0].1;
     assert!(json.contains("doubleclick") && json.contains(r#""type":"block""#), "{json}");
     assert!(!json.contains(".cookie-banner"), "generic hiding is dropped: {json}");

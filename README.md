@@ -34,13 +34,26 @@ cargo build --bin maev --bin bundle && ./target/debug/bundle
 open target/bundle/maev.app
 ```
 
+## By the numbers
+
+Measured on an M2 MacBook with 16 GB, macOS 26.5, release build.
+
+| | |
+|---|---|
+| **Launch to first frame** | ~220 ms |
+| **App size** | 41 MB |
+| **Maev's own process** | ~108 MB with 6 sites open (pages run in WebKit's processes) |
+| **Blocking rules built in** | ~164,000 (EasyList 81k, EasyPrivacy 57k, cookie banners 25k) |
+| **Codebase** | ~5,900 lines of Rust |
+| **Vault** | 256-bit keys, ML-KEM-768 + X25519, Argon2id at 64 MiB |
+
 ## Why Maev
 
 Most agentic browsers ask you to trust a cloud service with your logged-in sessions, pay for someone else's API keys, and hope the model ignores whatever a malicious page tells it to do. Maev takes the opposite approach:
 
 - **Your subscription, not ours.** Agents run through the official `claude` CLI, signed in with your own Claude plan. No Maev account, no Maev server, no middleman holding your tokens.
 - **Security in code, not in prompts.** The things that matter (where a password may be filled, which clicks need your OK, what an agent may open) are enforced by Maev itself. An agent can't be talked out of them.
-- **Native and fast.** A Rust app on [gpui](https://github.com/zed-industries/zed) with the system WebKit engine: native scrolling, low memory, instant start.
+- **Native and fast.** A Rust app on [gpui](https://github.com/zed-industries/zed) with the system WebKit engine: native scrolling and a ~220 ms launch.
 - **Everything stays on your Mac.** Vault, history, agent memory and cookies are stored locally.
 
 ## Features

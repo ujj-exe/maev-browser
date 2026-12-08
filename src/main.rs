@@ -1555,11 +1555,14 @@ impl Maev {
 
     /// Opens or closes the page chat. Open, Maev's tools act on the tab you're looking at.
     fn toggle_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(h) = self.float.take() {
-            let _ = h.update(cx, |_, w, _| w.remove_window());
-            return self.bar_closed(cx);
+        if let Some(h) = self.float {
+            // The bar plays its exit, then removes itself and calls bar_closed.
+            let _ = h.update(cx, |b, w, cx| b.close(w, cx));
+            return;
         }
         if self.bar_shut.is_some_and(|t| t.elapsed() < Duration::from_millis(400)) { return; }
+        // Only over a web page: the start page, chat and settings have their own input.
+        if self.cur().is_none() || self.chat.is_some() || self.settings.is_some() { return; }
         self.panel = true;
         // Centred on the page, its bottom on the page's bottom edge.
         let b = window.bounds();
