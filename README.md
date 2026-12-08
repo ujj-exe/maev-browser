@@ -24,7 +24,7 @@
 curl -fsSL https://raw.githubusercontent.com/ujj-exe/maev-browser/main/install.sh | sh
 ```
 
-Builds Maev from source and puts it in `/Applications`. Runs on Apple Silicon and Intel Macs with macOS 12 or later. Needs only Xcode's command line tools, not full Xcode; Rust is installed for you if it's missing. Agents also need the [`claude` CLI](https://docs.anthropic.com/en/docs/claude-code), installed and signed in.
+Downloads the latest build (made by GitHub from `main` on every push) and puts it in `/Applications`, so there's nothing to compile. Runs on Apple Silicon and Intel Macs with macOS 12 or later. Use this command rather than downloading the zip in a browser: the app isn't notarized, and a browser download makes macOS block it until you allow it in System Settings → Privacy & Security. To build from source instead, add `MAEV_SOURCE=1` before `sh` (needs Xcode's command line tools; Rust is installed for you if missing). Agents also need the [`claude` CLI](https://docs.anthropic.com/en/docs/claude-code), installed and signed in.
 
 **Updates:** Maev checks GitHub for a newer version at launch and every 6 hours. When there is one, an **Update** button appears in the toolbar: it rebuilds Maev in the background, then **Restart** opens the new build.
 

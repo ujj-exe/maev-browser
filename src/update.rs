@@ -1,6 +1,6 @@
-//! Updates. Maev is built from source by install.sh, so updating is running it again: the copy in
-//! /Applications checks GitHub for a newer commit than the one it was built from, and a toolbar button
-//! rebuilds it in the background, then restarts into the new build.
+//! Updates. GitHub builds Maev on every push to main (.github/workflows/release.yml); the copy in
+//! /Applications checks that build's commit against its own, and a toolbar button runs install.sh, which
+//! downloads the new build into /Applications, then restarts into it.
 
 use std::{process::Command, sync::{OnceLock, atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed}}, time::Duration};
 
@@ -18,7 +18,8 @@ static CHECKING: AtomicBool = AtomicBool::new(false);
 const GAP: u64 = 120;
 
 const APP: &str = "/Applications/Maev.app";
-const REPO: &str = "https://api.github.com/repos/ujj-exe/maev-browser/commits/main";
+/// The commit of the latest published build (not main's head: that would offer an update GitHub hasn't built yet).
+const LATEST: &str = "https://github.com/ujj-exe/maev-browser/releases/download/latest/commit.txt";
 const INSTALL: &str = "https://raw.githubusercontent.com/ujj-exe/maev-browser/main/install.sh";
 
 /// The commit this build came from (written by the bundler). Only the installed copy updates itself;
@@ -50,7 +51,7 @@ fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EP
 
 /// One call to GitHub. The caller has set CHECKING.
 fn check(b: &str) {
-    let out = Command::new("curl").args(["-fsS", "-m", "15", "-H", "Accept: application/vnd.github.sha", REPO]).output();
+    let out = Command::new("curl").args(["-fsSL", "-m", "15", LATEST]).output();
     let latest = out.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
     OK.store(latest.is_some(), Relaxed);
     if latest.is_some_and(|l| newer(b, &l)) { STATE.store(AVAILABLE, Relaxed); }
@@ -58,6 +59,9 @@ fn check(b: &str) {
     CHECKING.store(false, Relaxed);
     crate::runner::DIRTY.store(true, Relaxed); // redraw the settings line
 }
+
+/// Only the copy in /Applications updates itself (a dev build in target/ never does).
+pub fn installed() -> bool { built().is_some() }
 
 /// Settings' Check now. Does nothing within GAP of the last check, or while one runs.
 pub fn check_now() {

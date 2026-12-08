@@ -1,0 +1,39 @@
+# Builds Maev (Apple Silicon + Intel) on every push to main and publishes it as the "latest" release.
+# install.sh and the in-app updater download that, so nobody has to compile Maev.
+name: Release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: release
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the app
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: |
+          cargo build --release --bin bundle
+          cargo build --release --bin maev --target aarch64-apple-darwin
+          cargo build --release --bin maev --target x86_64-apple-darwin
+          lipo -create -output target/release/maev target/aarch64-apple-darwin/release/maev target/x86_64-apple-darwin/release/maev
+          ./target/release/bundle
+          codesign --force --deep -s - target/bundle/maev.app
+          ditto -c -k --keepParent target/bundle/maev.app Maev.zip
+          git rev-parse HEAD > commit.txt
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view latest >/dev/null 2>&1 || gh release create latest --title "Latest build" --notes "Built from main on every push. install.sh and Maev's updater install it."
+          # The app first, then the commit: an updater that sees the new commit always finds the new app.
+          gh release upload latest Maev.zip --clobber
+          gh release upload latest commit.txt --clobber
