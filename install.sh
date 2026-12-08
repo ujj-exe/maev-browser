@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds Maev from source and installs it to /Applications.
 set -e
-command -v xcrun >/dev/null || { echo "Maev needs Xcode (or its command line tools): xcode-select --install"; exit 1; }
+# /usr/bin/xcrun exists even without the tools, so ask xcode-select instead.
+xcode-select -p >/dev/null 2>&1 || { xcode-select --install; echo "Install Apple's command line tools in the window that opened, then run this again."; exit 1; }
 if ! command -v cargo >/dev/null; then
   echo "Installing Rust..."
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y

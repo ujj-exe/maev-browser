@@ -33,13 +33,12 @@ fn main() -> std::io::Result<()> {
     std::fs::create_dir_all(app.join("Contents/MacOS"))?;
     std::fs::copy(&bin, app.join("Contents/MacOS/maev"))?;
     std::fs::write(app.join("Contents/Info.plist"), PLIST)?;
-    // Liquid Glass icon (light, dark, clear, tinted) from the Icon Composer file; also writes a Maev.icns fallback.
+    // Liquid Glass icon (light, dark, clear, tinted) plus a Maev.icns fallback, prebuilt from assets/Maev.icon so
+    // building needs no Xcode. After editing the icon: xcrun actool assets/Maev.icon --compile assets/icon --app-icon Maev
+    //   --platform macosx --target-device mac --minimum-deployment-target 14.0 --output-partial-info-plist /tmp/i.plist
     let res = app.join("Contents/Resources");
     std::fs::create_dir_all(&res)?;
-    let res = std::fs::canonicalize(&res)?; // actool resolves relative paths oddly
-    let _ = std::process::Command::new("xcrun").arg("actool").arg(std::fs::canonicalize("assets/Maev.icon")?).arg("--compile").arg(&res)
-        .args(["--app-icon", "Maev", "--platform", "macosx", "--target-device", "mac", "--minimum-deployment-target", "14.0", "--output-partial-info-plist", "target/icon-info.plist"])
-        .stdout(std::process::Stdio::null()).status();
+    for f in ["Assets.car", "Maev.icns"] { std::fs::copy(Path::new("assets/icon").join(f), res.join(f))?; }
     // Registers the bundle with Launch Services so it shows up as a browser right away.
     let _ = std::process::Command::new("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister").arg("-f").arg(app).status();
     println!("{}", app.display());

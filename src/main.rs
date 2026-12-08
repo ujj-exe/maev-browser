@@ -1206,6 +1206,11 @@ impl gpui_kit::Render for Maev {
                         else if v.tasks.is_empty() { v.new_agent(window, cx); }
                         else { v.open_task(v.last_chat.min(v.tasks.len() - 1), window, cx); }
                     })))
+                // No sidebar switch here: one button flips light and dark.
+                .child(div().id("theme-toggle").size(px(30.)).rounded(px(8.)).flex().items_center().justify_center().cursor_pointer()
+                    .hover(|d| d.bg(ui::hover_strong()))
+                    .child(icon(if ui::dark() { "sun" } else { "moon" }, ui::muted()))
+                    .on_click(cx.listener(|v, _, window, cx| v.set_dark(!ui::dark(), window, cx))))
                 .child(div().id("open-settings").size(px(30.)).rounded(px(8.)).flex().items_center().justify_center().cursor_pointer()
                     .hover(|d| d.bg(ui::hover_strong())).when(self.settings.is_some() && self.settings != Some(VAULT), |d| d.bg(ui::hover()))
                     .child(icon("settings", if self.settings.is_some() && self.settings != Some(VAULT) { ui::text() } else { ui::muted() }))
