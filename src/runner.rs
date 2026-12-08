@@ -36,6 +36,8 @@ pub struct TaskState {
     /// Last page state the model saw (header, lines), for sending only what changed.
     pub last_page: Option<(String, String)>,
     pub error: Option<String>,
+    /// Shown in place of the current step while set: the API can't be reached and the CLI is retrying.
+    pub status: Option<String>,
     /// Tokens in context after the last turn.
     pub context: u64,
     pub started: Option<Instant>,
@@ -433,7 +435,9 @@ fn recall_items(text: &str) -> Vec<(String, String)> {
 
 fn on_event(task: &Arc<Task>, v: &Value) {
     let mut st = task.state();
-    match v["type"].as_str().unwrap_or("") {
+    let ty = v["type"].as_str().unwrap_or("");
+    if matches!(ty, "stream_event" | "assistant" | "result") { st.status = None; }
+    match ty {
         // Text as the model writes it: a step per text block, grown by each delta.
         "stream_event" => {
             let e = &v["event"];
@@ -454,12 +458,15 @@ fn on_event(task: &Arc<Task>, v: &Value) {
         "system" if v["subtype"] == "init" => {
             if let Some(id) = v["session_id"].as_str() { let _ = std::fs::write(task.dir.join("conversation/session"), id); }
         }
+        // The CLI retrying a failed API call (offline, DNS, overloaded): say so instead of a silent "Thinking".
+        "system" if matches!(v["subtype"].as_str(), Some("api_retry" | "api_error")) => {
+            st.status = Some("Can't reach Claude, retrying…".into());
+        }
         "assistant" => {
             for b in v["message"]["content"].as_array().into_iter().flatten() {
                 match b["type"].as_str() {
                     Some("text") => {
                         let t = b["text"].as_str().unwrap_or("").trim().to_string();
-                        if !t.is_empty() { log_chat(&task.dir, "a", &t); }
                         match st.streamed.pop_front() {
                             Some(n) if matches!(st.steps.get(n), Some(Step::Text(_))) => st.steps[n] = Step::Text(t),
                             _ => if !t.is_empty() { st.steps.push(Step::Text(t)); },
@@ -494,6 +501,9 @@ fn on_event(task: &Arc<Task>, v: &Value) {
         "result" => {
             st.running = false;
             st.streamed.clear();
+            // Only the turn's last text is the answer; earlier text was narration between steps.
+            let from = st.steps.iter().rposition(|s| matches!(s, Step::User(_))).map_or(0, |i| i + 1);
+            if let Some(t) = st.steps[from..].iter().rev().find_map(|s| match s { Step::Text(t) if !t.is_empty() => Some(t.clone()), _ => None }) { log_chat(&task.dir, "a", &t); }
             if v["is_error"].as_bool().unwrap_or(false) && !task.stopped() {
                 st.error = Some(v["result"].as_str().unwrap_or("The turn failed.").to_string());
             }
@@ -665,4 +675,22 @@ fn base64_matches() {
     assert_eq!(base64(b"f"), "Zg==");
     assert_eq!(base64(b"fo"), "Zm8=");
     assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+}
+
+#[test]
+fn only_final_text_is_the_reply() {
+    let dir = std::env::temp_dir().join(format!("maev-turn-{}", random_hex(4)));
+    std::fs::create_dir_all(dir.join("conversation")).unwrap();
+    let t = Arc::new(task(dir.clone(), "t".into(), false));
+    t.state().steps.push(Step::User("go".into()));
+    let say = |s: &str| json!({ "type": "assistant", "message": { "content": [{ "type": "text", "text": s }] } });
+    on_event(&t, &json!({ "type": "system", "subtype": "api_retry" }));
+    assert!(t.state().status.is_some());
+    on_event(&t, &say("Loading…"));
+    assert!(t.state().status.is_none());
+    on_event(&t, &json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "1", "name": "mcp__maev__wait", "input": {} }] } }));
+    on_event(&t, &say("Here it is"));
+    on_event(&t, &json!({ "type": "result", "usage": {} }));
+    assert_eq!(std::fs::read_to_string(dir.join("conversation/chat.jsonl")).unwrap(), "{\"a\":\"Here it is\"}\n");
+    let _ = std::fs::remove_dir_all(dir);
 }

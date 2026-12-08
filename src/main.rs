@@ -787,6 +787,9 @@ impl Maev {
         if DIRTY.take() {
             // A click in a split column makes that page the open one (address bar, back, reload act on it).
             if let Some(id) = CLICKED.take() {
+                // The page has the keyboard now: take gpui's focus off the address bar (or any field), so clicking
+                // it again asks for the keys back (else typing there went into the page).
+                window.focus(&self.focus, cx);
                 let hit = self.split.iter().copied().find(|&j| self.tabs[j].as_ref().is_some_and(|b| b.identifier() == id));
                 if let Some(j) = hit.filter(|&j| j != self.active) { self.activate(j, window, cx); }
             }
@@ -2099,6 +2102,10 @@ impl Maev {
         // ---- steps: what was said and done, in plain words (no code, no page dumps) ----
         // A tool step joins the next one with a line that grows down as that step arrives.
         let joins: Vec<bool> = (0..st.steps.len()).map(|k| matches!(st.steps.get(k + 1), Some(runner::Step::Tool { .. }))).collect();
+        let turn_from = st.steps.iter().rposition(|s| matches!(s, runner::Step::User(_))).map_or(0, |i| i + 1);
+        let narration: Vec<bool> = (0..st.steps.len()).map(|k| matches!(st.steps[k], runner::Step::Text(_)) && (
+            (st.running && k >= turn_from)
+            || st.steps[k + 1..].iter().take_while(|s| !matches!(s, runner::Step::User(_))).any(|s| matches!(s, runner::Step::Tool { .. })))).collect();
         let site_fav = self.task_site.get(&tid).and_then(|p| self.icons.get(&p.icon).cloned().flatten());
         let steps: Vec<AnyElement> = st.steps.iter().enumerate().map(|(k, s)| match s {
             // Your message rises from the prompt bar into place.
@@ -2107,6 +2114,10 @@ impl Maev {
                 div().flex().justify_end().opacity(e).mt(px((1. - e) * 90.))
                     .child(div().max_w(px(560.)).px_4().py_2().rounded(px(18.)).bg(ui::hover_strong()).text_base().text_color(ui::text()).child(t.clone()))
                     .into_any_element()
+            }
+            runner::Step::Text(t) if narration[k] => {
+                let line = t.lines().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
+                enter(div(), ease(self.born.get(&(tid, k)), motion::ENTER, &mut anim)).pl(px(34.)).text_sm().text_color(ui::muted()).truncate().child(line).into_any_element()
             }
             runner::Step::Text(t) => {
                 // Streamed text: show it a little behind the model, catching up smoothly.
@@ -2181,6 +2192,7 @@ impl Maev {
         let approval = st.approval.as_ref().map(|(w, strong, _)| (w.clone(), *strong));
         let running = st.running;
         let error = st.error.clone();
+        let retry = st.status.clone();
         let working = st.started.filter(|_| running).map(|t| t.elapsed().as_secs());
         let ctx_tokens = st.context;
         drop(st);
@@ -2244,7 +2256,8 @@ impl Maev {
                 .children(steps)
                 .when_some(ask_card, |d, c| d.child(c))
                 .when_some(timer.clone(), |d, t| d.child(div().flex().items_center().gap_1().text_sm().text_color(ui::muted())
-                    .child("Working for").child(rolled(&self.roll_timer, &t, 20.))))
+                    .child("Working for").child(rolled(&self.roll_timer, &t, 20.))
+                    .when_some(retry, |d, r| d.child(format!("· {r}")))))
                 .when_some(error, |d, e| d.child(div().text_sm().text_color(rgb(0xE5484D)).child(e))));
 
         // ---- the agent's tab: live, or a step of its run (Bencho's Step player) ----

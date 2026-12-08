@@ -265,7 +265,8 @@ pub fn fit_height(view: *mut std::ffi::c_void, h: f64) {
         let f: CGRect = msg_send![w, frame];
         if (f.size.height - h).abs() < 0.5 { return; }
         let r = CGRect { origin: f.origin, size: CGSize { width: f.size.width, height: h } };
-        let _: () = msg_send![w, setFrame: r, display: Bool::YES];
+        // No forced redraw: gpui draws the new size itself (forcing it every frame of a glide is what lagged).
+        let _: () = msg_send![w, setFrame: r, display: Bool::NO];
     });
 }
 
@@ -361,10 +362,14 @@ pub fn place_pane(pane: usize, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
         let flipped: Bool = msg_send![parent, isFlipped];
         let y = if flipped.as_bool() { y as f64 } else { b.size.height - (y + h) as f64 };
         let r = CGRect { origin: CGPoint { x: x as f64, y }, size: CGSize { width: w as f64, height: h as f64 } };
+        // Only what changed: touching a glass view makes the window server redraw its glass.
         let now: CGRect = msg_send![pane, frame];
         if now != r { let _: () = msg_send![pane, setFrame: r]; }
-        let _: () = msg_send![pane, setAlphaValue: alpha as f64];
-        let _: () = msg_send![pane, setHidden: Bool::new(alpha <= 0. || w <= 0.)];
+        let a: f64 = msg_send![pane, alphaValue];
+        if (a - alpha as f64).abs() > 0.001 { let _: () = msg_send![pane, setAlphaValue: alpha as f64]; }
+        let hide = alpha <= 0. || w <= 0.;
+        let hidden: Bool = msg_send![pane, isHidden];
+        if hidden.as_bool() != hide { let _: () = msg_send![pane, setHidden: Bool::new(hide)]; }
     }
 }
 
@@ -372,6 +377,9 @@ pub fn place_pane(pane: usize, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
 pub fn set_alpha(view: *mut std::ffi::c_void, a: f32) {
     let w = ns_window(view);
     if w.is_null() { return; }
-    unsafe { let _: () = msg_send![w, setAlphaValue: a as f64]; }
+    unsafe {
+        let now: f64 = msg_send![w, alphaValue];
+        if (now - a as f64).abs() > 0.001 { let _: () = msg_send![w, setAlphaValue: a as f64]; }
+    }
 }
 

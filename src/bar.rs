@@ -93,7 +93,11 @@ impl Render for Bar {
         // Opens as just the prompt: an answer shows only for what you asked since.
         let reply = (from > self.since).then(|| turn.iter().rev().find_map(|s| if let Step::Text(t) = s { Some(t.clone()) } else { None })).flatten();
         let doing = st.running.then(|| {
-            let l = turn.iter().rev().find_map(|s| match s { Step::Tool { label, done: false, .. } => Some(label.clone()), _ => None });
+            // Everything mid-turn is status: a retry, the running step, or the model's latest note between steps.
+            let l = st.status.clone().or_else(|| turn.iter().rev().find_map(|s| match s {
+                Step::Tool { label, done: false, .. } => Some(label.clone()),
+                Step::Text(t) if !t.trim().is_empty() => t.lines().find(|l| !l.trim().is_empty()).map(str::to_string),
+                _ => None }));
             let secs = st.started.map_or(0, |t| t.elapsed().as_secs());
             format!("{} · {secs}s", l.unwrap_or_else(|| "Thinking".into()))
         });
