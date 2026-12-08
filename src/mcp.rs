@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 
-pub const TOOLS: [&str; 13] = ["mcp__maev__navigate", "mcp__maev__click", "mcp__maev__input_text", "mcp__maev__fill_secret", "mcp__maev__send_keys", "mcp__maev__scroll", "mcp__maev__go_back",
+pub const TOOLS: [&str; 14] = ["mcp__maev__navigate", "mcp__maev__new_tab", "mcp__maev__click", "mcp__maev__input_text", "mcp__maev__fill_secret", "mcp__maev__send_keys", "mcp__maev__scroll", "mcp__maev__go_back",
     "mcp__maev__wait", "mcp__maev__get_text", "mcp__maev__screenshot", "mcp__maev__recall", "mcp__maev__remember", "mcp__maev__forget"];
 
 /// Short descriptions on purpose: they ride along with every request (Kyno: lean tool text).
@@ -17,6 +17,7 @@ fn tools() -> Value {
     let n = |d: &str| json!({ "type": "number", "description": d });
     json!([
         { "name": "navigate", "description": "Open a URL in your tab.", "inputSchema": obj(json!({ "url": s("Full URL") }), &["url"]) },
+        { "name": "new_tab", "description": "Open a URL in a new tab, which becomes your tab. Use it instead of navigate when your tab is the page the user is on and the task needs another site, so their page stays.", "inputSchema": obj(json!({ "url": s("Full URL") }), &["url"]) },
         { "name": "click", "description": "Click an element by its [index] from the page state. For canvas apps with no element (a Google Sheets cell), give x and y from the screenshot picture instead.",
           "inputSchema": obj(json!({ "index": n("Element index"), "x": n("X in the screenshot"), "y": n("Y in the screenshot") }), &[]) },
         { "name": "input_text", "description": "Type text. With index: replaces the text of that field (also picks a <select> option). Without index: types where the cursor is, like a keyboard; \\t presses Tab and \\n presses Enter. \

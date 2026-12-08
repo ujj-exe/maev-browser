@@ -173,6 +173,18 @@ fn key_event(name: &str) -> Result<(String, u16), String> {
 
 fn key(name: &str) -> Result<(), String> { engine::keys(vec![key_event(name)?]) }
 
+/// Like goto, in a new tab that becomes the driven one (the user's page stays as it was).
+pub fn goto_new(task: &Task, url: &str) -> Result<String, String> {
+    let before = engine::on_main(|| crate::web::driven().identifier());
+    engine::on_main(crate::agent_new_tab);
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    while engine::on_main(|| crate::web::driven().identifier()) == before {
+        if std::time::Instant::now() > until { return Err("Could not open a new tab.".into()); }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    goto(task, url)
+}
+
 pub fn goto(task: &Task, url: &str) -> Result<String, String> {
     let url = url.trim();
     let url = if url.starts_with("https://") || url.starts_with("http://") { url.to_string() }

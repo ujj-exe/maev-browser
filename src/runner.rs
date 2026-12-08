@@ -370,6 +370,7 @@ fn tool_step(id: &str, name: &str, input: &Value) -> Step {
     let s = |k: &str| input[k].as_str().unwrap_or("").to_string();
     let (icon, label) = match name.trim_start_matches("mcp__maev__") {
         "navigate" => ("globe", format!("Opening {}", short_url(&s("url")))),
+        "new_tab" => ("plus", format!("Opening {} in a new tab", short_url(&s("url")))),
         "click" => ("globe", "Clicking".into()),
         "input_text" => ("globe", "Typing".into()),
         "fill_secret" => ("globe", "Filling from the vault".into()),

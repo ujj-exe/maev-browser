@@ -253,11 +253,20 @@ pub fn plain_panel(view: *mut std::ffi::c_void) {
 pub fn fit_height(view: *mut std::ffi::c_void, h: f64) {
     let w = ns_window(view);
     if w.is_null() { return; }
-    unsafe {
+    // Kept alive until the resize runs, even if the bar closes first.
+    struct Win(objc2::rc::Retained<AnyObject>);
+    unsafe impl Send for Win {}
+    let Some(w) = (unsafe { objc2::rc::Retained::retain(w) }).map(Win) else { return };
+    // On the next turn of the main queue, never inside gpui's drawing: gpui drops a resize notice that arrives
+    // while it draws, then keeps drawing at the old height (the answer cut off, or a sliver of an old card left).
+    dispatch2::DispatchQueue::main().exec_async(move || unsafe {
+        let win = w; // the whole Win (Send), not just its field
+        let w = &*win.0;
         let f: CGRect = msg_send![w, frame];
+        if (f.size.height - h).abs() < 0.5 { return; }
         let r = CGRect { origin: f.origin, size: CGSize { width: f.size.width, height: h } };
         let _: () = msg_send![w, setFrame: r, display: Bool::YES];
-    }
+    });
 }
 
 /// Makes `child`'s window ride along with `parent`'s (moves with it, stays just above it, no lag).
@@ -317,3 +326,52 @@ pub mod default_browser {
         }
     }
 }
+
+/// A Liquid Glass pane behind gpui in a small window (the ⌃⌥ bar's cards), hidden until placed.
+/// 0 before macOS 26, where there's no NSGlassEffectView: the caller draws solid cards instead.
+pub fn glass_pane(view: *mut std::ffi::c_void, radius: f64, dark: bool) -> usize {
+    let view = view as *mut AnyObject;
+    let Some(cls) = AnyClass::get(c"NSGlassEffectView") else { return 0 };
+    if view.is_null() { return 0; }
+    unsafe {
+        let pane: *mut AnyObject = msg_send![cls, alloc];
+        let pane: *mut AnyObject = msg_send![pane, initWithFrame: CGRect::default()];
+        let _: () = msg_send![pane, setCornerRadius: radius];
+        // Tinted like the main window's glass, a little denser: text over a busy page must stay readable.
+        let (c, a) = if dark { (0.11f64, 0.82f64) } else { (0.96f64, 0.82f64) };
+        let tint: *mut AnyObject = msg_send![AnyClass::get(c"NSColor").unwrap(), colorWithSRGBRed: c, green: c, blue: c + 0.01, alpha: a];
+        let _: () = msg_send![pane, setTintColor: tint];
+        let _: () = msg_send![pane, setHidden: Bool::YES];
+        // Behind gpui, in the window's content view, the way install_glass does it.
+        let w: *mut AnyObject = msg_send![view, window];
+        let content: *mut AnyObject = msg_send![w, contentView];
+        let _: () = msg_send![content, addSubview: pane, positioned: -1i64, relativeTo: std::ptr::null_mut::<AnyObject>()];
+        pane as usize
+    }
+}
+
+/// Puts a glass pane at a rect in gpui's top-left coordinates, with an opacity (0 hides it).
+pub fn place_pane(pane: usize, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
+    let pane = pane as *mut AnyObject;
+    if pane.is_null() { return; }
+    unsafe {
+        let parent: *mut AnyObject = msg_send![pane, superview];
+        if parent.is_null() { return; }
+        let b: CGRect = msg_send![parent, bounds];
+        let flipped: Bool = msg_send![parent, isFlipped];
+        let y = if flipped.as_bool() { y as f64 } else { b.size.height - (y + h) as f64 };
+        let r = CGRect { origin: CGPoint { x: x as f64, y }, size: CGSize { width: w as f64, height: h as f64 } };
+        let now: CGRect = msg_send![pane, frame];
+        if now != r { let _: () = msg_send![pane, setFrame: r]; }
+        let _: () = msg_send![pane, setAlphaValue: alpha as f64];
+        let _: () = msg_send![pane, setHidden: Bool::new(alpha <= 0. || w <= 0.)];
+    }
+}
+
+/// Fades a whole window: everything in it (text, shadows, glass) together.
+pub fn set_alpha(view: *mut std::ffi::c_void, a: f32) {
+    let w = ns_window(view);
+    if w.is_null() { return; }
+    unsafe { let _: () = msg_send![w, setAlphaValue: a as f64]; }
+}
+

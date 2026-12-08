@@ -10,7 +10,7 @@ pub struct Out { pub text: String, pub images: Vec<Vec<u8>>, pub error: bool }
 /// The picture after the latest action, small, for the chat's steps and the agent popup.
 pub static LAST_SHOT: std::sync::Mutex<Option<image::RgbImage>> = std::sync::Mutex::new(None);
 
-pub const ACTIONS: [&str; 10] = ["navigate", "click", "input_text", "fill_secret", "send_keys", "scroll", "go_back", "wait", "get_text", "screenshot"];
+pub const ACTIONS: [&str; 11] = ["navigate", "new_tab", "click", "input_text", "fill_secret", "send_keys", "scroll", "go_back", "wait", "get_text", "screenshot"];
 
 /// Runs one action. `a` is the tool's arguments.
 pub fn act(task: &Arc<Task>, name: &str, a: &Value) -> Out {
@@ -20,6 +20,7 @@ pub fn act(task: &Arc<Task>, name: &str, a: &Value) -> Out {
     let mut returned = None;
     let r: Result<String, String> = if task.stopped() { Err("The user stopped the task.".into()) } else { match name {
         "navigate" => page::goto(task, &s("url")),
+        "new_tab" => page::goto_new(task, &s("url")),
         "click" => match (n("index"), n("x"), n("y")) {
             (Some(i), _, _) => page::click(task, &Value::from(i as i64)),
             (None, Some(x), Some(y)) => page::click_at(task, x, y),

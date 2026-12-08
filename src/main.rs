@@ -81,6 +81,7 @@ thread_local! {
     static DIRTY: Cell<bool> = const { Cell::new(false) };
     /// URLs pages asked to open in a new window; opened as tabs.
     static POPUPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static AGENT_TAB: Cell<bool> = const { Cell::new(false) };
     /// Downloads this session, in start order; updated by WebKit's download delegate.
     static DOWNLOADS: RefCell<Vec<Download>> = const { RefCell::new(Vec::new()) };
     /// Browser shortcuts caught while a page had the keyboard.
@@ -97,6 +98,8 @@ thread_local! {
 
 /// A page was clicked (called by web.rs).
 pub fn clicked(id: i32) { CLICKED.set(Some(id)); DIRTY.set(true); }
+/// Maev's new_tab tool (on the main thread): a fresh tab that becomes the one it drives, so your page stays put.
+pub fn agent_new_tab() { AGENT_TAB.set(true); DIRTY.set(true); }
 
 
 
@@ -772,6 +775,10 @@ impl Maev {
         if runner::DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed) || tick { self.watch_tasks(cx); cx.notify(); }
         for b in self.tabs.iter().flatten().chain(web::agent_tab().as_ref()) { b.poll(); }
         web::poll_downloads();
+        // The bar is for web pages: settings, the vault, chat or the start page send it away.
+        if let Some(h) = self.float.filter(|_| self.cur().is_none() || self.chat.is_some() || self.settings.is_some()) {
+            let _ = h.update(cx, |b, w, cx| b.close(w, cx));
+        }
         let u = update::STATE.load(std::sync::atomic::Ordering::Relaxed);
         if u != self.update_seen { self.update_seen = u; cx.notify(); }
         // Pages paint themselves, so redraw the chrome only when their state changed.
@@ -784,6 +791,14 @@ impl Maev {
                 if let Some(j) = hit.filter(|&j| j != self.active) { self.activate(j, window, cx); }
             }
             for url in POPUPS.take() { self.new_tab(window, cx); self.open_url(&url, window, cx); }
+            if AGENT_TAB.take() {
+                self.new_tab(window, cx);
+                self.tabs[self.active] = Some(web::new_tab("about:blank", native::content_view(window)));
+                self.drive_tab = self.cur().cloned();
+                web::set_drive(self.drive_tab.clone());
+                self.sync_size(window);
+                cx.notify();
+            }
             for sc in SHORTCUTS.take() { self.shortcut(sc, window, cx); }
             // Keep the address bar in step with the page, unless the user is typing in it.
             let url = self.info(self.page_browser().as_ref()).url;
@@ -2146,8 +2161,9 @@ impl Maev {
                             .child(div().w(px(1.5)).h(relative(line)).rounded_full().bg(ui::hairline())))))
                     .child(div().flex_1().min_w_0().flex().flex_col().gap_2().pb(px(if joins[k] { 10. } else { 4. }))
                         .child(div().id(("step", k)).h(px(32.)).flex().items_center().gap_2().text_base()
-                            .child(div().text_color(if *done { ui::muted() } else { ui::text() }).child(head))
-                            .when(!tail.is_empty(), |d| d.child(div().text_color(rgb(ui::BLUE)).child(tail)))
+                            // Long labels (a remembered fact, a long URL) end in "…" instead of running off the window.
+                            .child(div().min_w_0().truncate().text_color(if *done { ui::muted() } else { ui::text() }).child(head))
+                            .when(!tail.is_empty(), |d| d.child(div().min_w_0().truncate().text_color(rgb(ui::BLUE)).child(tail)))
                             .when(has, |d| d.child(icon(if open { "chevron-up" } else { "chevron-down" }, ui::muted())))
                             .when(has, |d| d.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
                                 if !v.open_steps.remove(&(tid, k)) { v.open_steps.insert((tid, k)); v.opened.insert((tid, k), Instant::now()); }
