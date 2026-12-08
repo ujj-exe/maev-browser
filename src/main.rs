@@ -52,7 +52,7 @@ struct Download { id: u32, name: String, path: String, received: i64, total: i64
 struct Visit { time: u64, url: String, title: String, icon: String }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Shortcut { NewTab, CloseTab, Reopen, FocusAddress, Reload, Back, Forward, Tab(usize), Step(isize), CopyUrl, Find, Print, HardReload, History, Pin, Quit, Zoom(i32), Panel }
+enum Shortcut { NewTab, CloseTab, Reopen, FocusAddress, Reload, Back, Forward, Tab(usize), Step(isize), CopyUrl, Find, Print, HardReload, History, Pin, Private, Quit, Zoom(i32), Panel }
 
 /// ⌘-key → browser shortcut (Windows virtual-key codes).
 fn shortcut_for(vk: i32, shift: bool) -> Option<Shortcut> {
@@ -63,7 +63,7 @@ fn shortcut_for(vk: i32, shift: bool) -> Option<Shortcut> {
         // ⌘⇧T reopen, ⌘⇧[ / ⌘⇧] previous / next tab, ⌘⇧C copy the page's address
         (0x54, true) => Shortcut::Reopen, (0xDB, true) => Shortcut::Step(-1), (0xDD, true) => Shortcut::Step(1), (0x43, true) => Shortcut::CopyUrl,
         (0x46, false) => Shortcut::Find,
-        (0x50, false) => Shortcut::Print, (0x52, true) => Shortcut::HardReload, (0x59, false) => Shortcut::History, (0x44, false) => Shortcut::Pin,
+        (0x50, false) => Shortcut::Print, (0x52, true) => Shortcut::HardReload, (0x59, false) => Shortcut::History, (0x44, false) => Shortcut::Pin, (0x4E, true) => Shortcut::Private,
         // ⌘= / ⌘+ / ⌘- / ⌘0, as Chrome. Zoom(+1 in, -1 out, 0 reset)
         (0xBB | 0x6B, _) => Shortcut::Zoom(1), (0xBD | 0x6D, _) => Shortcut::Zoom(-1), (0x30, false) => Shortcut::Zoom(0),
         (0x31..=0x39, false) => Shortcut::Tab((vk - 0x31) as usize),
@@ -90,6 +90,10 @@ thread_local! {
     /// A choice from a tab's right-click menu: (tab, item).
     /// The login picked from several for one site: (tab id, item).
     static LOGIN_PICK: RefCell<Option<(i32, vault::Item)>> = const { RefCell::new(None) };
+    /// Links opened from private tabs: (url, in the background). They open as private tabs.
+    static PRIVATE_LINKS: RefCell<Vec<(String, bool)>> = const { RefCell::new(Vec::new()) };
+    /// A sign-in the page just submitted: (tab id, site, username, password), to offer saving to the vault.
+    static SAVE_OFFER: RefCell<Option<(i32, String, String, zeroize::Zeroizing<String>)>> = const { RefCell::new(None) };
     static TAB_PICK: Cell<Option<(usize, &'static str)>> = const { Cell::new(None) };
     static AGENT_TAB: Cell<bool> = const { Cell::new(false) };
     /// Downloads this session, in start order; updated by WebKit's download delegate.
@@ -162,6 +166,8 @@ struct Maev {
     used: Vec<u64>,
     /// Addresses of closed tabs, newest last, for ⌘⇧T.
     closed: Vec<String>,
+    /// Offer to save a just-submitted sign-in: (tab id, site, username, password, when).
+    save_offer: Option<(i32, String, String, zeroize::Zeroizing<String>, Instant)>,
     /// (site, username) of every vault login, known once the vault was unlocked this run; None before.
     vault_has: Option<Vec<(String, String)>>,
     /// Last check for tabs to put to sleep.
@@ -479,7 +485,7 @@ impl Maev {
             settings: None, engine: ENGINES.iter().position(|e| e.0 == pref("search").trim()).unwrap_or(0),
             restore: pref("restore").trim() != "0", top_tabs: pref("top_tabs").trim() == "1", session: String::new(),
             history: load_history(), addr_typed: String::new(), addr_fill: None, panel: false, float: None, bar_shut: None, drive_tab: None, agent_url: String::new(), seen: HashMap::new(), hist_q, cleared: [false; 3],
-            tasks: runner::load_all(pref("ask_first").trim() != "0"), tab_task: vec![None], asleep: vec![None], used: vec![now_secs()], closed: Vec::new(), vault_has: None, swept: 0, chat: None, live: 0, live_at: (16., 16.), live_drag: None, ask_first: pref("ask_first").trim() != "0", reply,
+            tasks: runner::load_all(pref("ask_first").trim() != "0"), tab_task: vec![None], asleep: vec![None], used: vec![now_secs()], closed: Vec::new(), save_offer: None, vault_has: None, swept: 0, chat: None, live: 0, live_at: (16., 16.), live_drag: None, ask_first: pref("ask_first").trim() != "0", reply,
             open_steps: Default::default(), steps_scroll: ScrollHandle::new(), seen_steps: 0,
             clock: Default::default(), toasts: Default::default(), slide: Default::default(), slide_for: String::new(),
             toggle: blocks::Toggle::new(pref("ask_first").trim() != "0"), roll_timer: Default::default(), roll_ctx: Default::default(), ctx_shown: 0.,
@@ -619,7 +625,7 @@ impl Maev {
                                                        && !self.info(self.tabs[i].as_ref()).audible
                                                        // Sleeping reloads the page later: typed text would be lost.
                                                        && !self.info(self.tabs[i].as_ref()).edited
-                                                       && !self.tabs[i].as_ref().is_some_and(|t| t.capturing())).collect();
+                                                       && !self.tabs[i].as_ref().is_some_and(|t| t.capturing() || t.private())).collect(); // a private page can't be reloaded later
         let mut pick: Vec<usize> = if tight { awake } else { awake.into_iter().filter(|&i| now.saturating_sub(self.used[i]) >= IDLE).collect() };
         pick.sort_by_key(|&i| self.used[i]);
         for i in pick {
@@ -647,7 +653,8 @@ impl Maev {
         self.tab_task.remove(i);
         self.asleep.remove(i);
         self.used.remove(i);
-        if let Some(u) = self.tab_url(i) { self.closed.push(u); if self.closed.len() > 20 { self.closed.remove(0); } }
+        let private = self.tabs.get(i).cloned().flatten().is_some_and(|t| t.private());
+        if let Some(u) = self.tab_url(i).filter(|_| !private) { self.closed.push(u); if self.closed.len() > 20 { self.closed.remove(0); } }
         if let Some(b) = self.tabs.remove(i) {
             PAGES.with_borrow_mut(|p| p.remove(&b.identifier()));
             b.close();
@@ -792,7 +799,10 @@ impl Maev {
     fn tab_action(&mut self, i: usize, act: &str, window: &mut Window, cx: &mut Context<Self>) {
         if i >= self.tabs.len() { return; }
         match act {
-            "Duplicate" => if let Some(u) = self.tab_url(i) { self.new_tab(window, cx); self.open_url(&u, window, cx); },
+            "Duplicate" => if let Some(u) = self.tab_url(i) {
+                if self.tabs[i].as_ref().is_some_and(|t| t.private()) { self.new_private(&u, true, window, cx); }
+                else { self.new_tab(window, cx); self.open_url(&u, window, cx); }
+            },
             "Copy link" => if let Some(u) = self.tab_url(i) {
                 cx.write_to_clipboard(ClipboardItem::new_string(u));
                 self.toasts.push("check", "Link copied".into(), String::new(), None);
@@ -843,6 +853,38 @@ impl Maev {
         }).detach();
     }
 
+    /// A private tab (⌘⇧N): its own cookies and storage, gone when Maev quits; no history, not restored.
+    fn new_private(&mut self, url: &str, show: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs.push(Some(web::new_tab_in(url, native::content_view(window), true)));
+        self.tab_task.push(None);
+        self.asleep.push(None);
+        self.used.push(now_secs());
+        if !show { self.sync_size(window); return cx.notify(); }
+        self.activate(self.tabs.len() - 1, window, cx);
+        if url == "about:blank" { self.addr.update(cx, |a, cx| { a.set_value("", window, cx); a.focus(window, cx); }); }
+    }
+
+    /// Saves the sign-in just offered to the vault, after Touch ID.
+    fn save_login(&mut self, cx: &mut Context<Self>) {
+        let Some((_, origin, user, pass, _)) = self.save_offer.take() else { return };
+        let name = if user.is_empty() { domain(&origin).to_string() } else { format!("{} ({user})", domain(&origin)) };
+        let task = cx.background_executor().spawn(async move {
+            vault::touch_id(&format!("save your login for {origin}")).map_err(|e| format!("Not saved: {e}"))?;
+            vault::put(&name, &origin, &user, pass, None, "user")?;
+            vault::entries()
+        });
+        cx.spawn(async move |this, cx| {
+            let r = task.await;
+            this.update(cx, |v, cx| {
+                match r {
+                    Ok(all) => { v.vault_has = Some(all.into_iter().map(|x| (x.1, x.2)).collect()); v.toasts.push("key-round", "Saved to vault".into(), String::new(), None); }
+                    Err(e) => v.toasts.push("key-round", "Not saved".into(), e, None),
+                }
+                cx.notify();
+            }).ok();
+        }).detach();
+    }
+
     fn fill_login(&mut self, id: i32, it: vault::Item) {
         let ok = web::fill_login(id, &it.origin, &it.user, &it.secret);
         vault::log("user", &it.name, &it.origin, if ok { "filled sign-in" } else { "page changed site, not filled" });
@@ -869,6 +911,7 @@ impl Maev {
             Shortcut::HardReload => if let Some(b) = b { b.reload_fresh() },
             Shortcut::History => { self.settings = Some(1); window.focus(&self.focus, cx); self.sync_size(window); cx.notify(); }
             Shortcut::Pin => self.toggle_pin(cx),
+            Shortcut::Private => self.new_private("about:blank", true, window, cx),
             Shortcut::Step(d) => { let n = self.tabs.len() as isize; self.activate((self.active as isize + d).rem_euclid(n) as usize, window, cx) }
             Shortcut::CopyUrl => {
                 let url = self.info(b.as_ref()).url;
@@ -964,6 +1007,11 @@ impl Maev {
             // A link from another app: come to the front (macOS no longer does it for us). Page popups: already in front.
             if !links.is_empty() { cx.activate(true); window.activate_window(); }
             for url in links { self.new_tab(window, cx); self.open_url(&url, window, cx); }
+            for (u, bg) in PRIVATE_LINKS.take() { self.new_private(&u, !bg, window, cx); }
+            if let Some((id, origin, user, pass)) = SAVE_OFFER.take() {
+                let known = self.vault_has.as_ref().is_some_and(|h| h.iter().any(|(s, u)| vault::same_site(s, &origin) && *u == user));
+                if vault::exists() && !known { self.save_offer = Some((id, origin, user, pass, Instant::now())); cx.notify(); }
+            }
             if let Some((id, it)) = LOGIN_PICK.take() { self.fill_login(id, it); }
             if let Some((i, act)) = TAB_PICK.take() { self.tab_action(i, act, window, cx); }
             for url in BACKGROUND.take() { self.background_tab(url); cx.notify(); }
@@ -991,7 +1039,7 @@ impl Maev {
 
     /// Logs each page a tab lands on, and keeps the latest visit's title and icon current.
     fn record_history(&mut self) {
-        let pages: Vec<(i32, PageInfo)> = self.tabs.iter().flatten().map(|b| (b.identifier(), self.info(Some(b)))).collect();
+        let pages: Vec<(i32, PageInfo)> = self.tabs.iter().flatten().filter(|b| !b.private()).map(|b| (b.identifier(), self.info(Some(b)))).collect();
         let mut changed: Vec<usize> = vec![];
         for (id, p) in pages {
             if !p.url.starts_with("http") { continue; }
@@ -1015,6 +1063,7 @@ impl Maev {
     fn save_session(&mut self) {
         let (mut urls, mut active) = (vec![], 0);
         for (i, t) in self.tabs.iter().enumerate() {
+            if t.as_ref().is_some_and(|t| t.private()) { continue; }
             let u = match &self.asleep[i] { Some(p) if t.is_none() => p.url.clone(), _ => self.info(t.as_ref()).url };
             if u.starts_with("http") { if i <= self.active { active = urls.len(); } urls.push(u); }
         }
@@ -1376,6 +1425,7 @@ impl gpui_kit::Render for Maev {
                     (false, None) => icon("globe", ui::muted()).into_any_element(),
                 })
                 .child(div().flex_1().truncate().child(title.clone()))
+                .when(b.as_ref().is_some_and(|b| b.private()), |d| d.child(Icon::empty().path("icons/hat-glasses.svg").size_3p5().text_color(ui::muted())))
                 .when_some(b.as_ref().map(|b| self.info(Some(b))).filter(|p| p.audible || p.muted), |d, p| d
                     .child(div().id(("mute", i)).size(px(20.)).rounded(px(5.)).flex().items_center().justify_center().hover(|d| d.bg(ui::press()))
                         .child(Icon::empty().path(if p.muted { "icons/volume-x.svg" } else { "icons/volume-2.svg" }).size_3p5().text_color(ui::muted()))
@@ -1521,7 +1571,15 @@ impl gpui_kit::Render for Maev {
                     .child(if running { format!("{} is working", t.title) } else { format!("Open {}", t.title) })
                     .on_click(cx.listener(move |v, _, window, cx| v.open_task(k, window, cx))))
             })
-            .when_some(vault::origin_of(&cur.url).filter(|o| live && cur.login && match &self.vault_has {
+            .when_some(self.save_offer.as_ref().filter(|o| live && Some(o.0) == self.page_browser().map(|b| b.identifier()) && o.4.elapsed() < Duration::from_secs(180)).map(|o| domain(&o.1).to_string()), |d, site| d
+                .child(div().id("save-login").h(px(30.)).pl_2().pr_1().rounded_full().bg(ui::hover()).flex().items_center().gap_1p5().text_sm().text_color(ui::text())
+                    .child(icon("key-round", rgb(ui::BLUE)))
+                    .child(div().id("save-login-yes").cursor_pointer().hover(|d| d.text_color(rgb(ui::BLUE))).child(format!("Save login for {site}"))
+                        .on_click(cx.listener(|v, _, _, cx| v.save_login(cx))))
+                    .child(div().id("save-login-no").size(px(22.)).rounded_full().flex().items_center().justify_center().cursor_pointer()
+                        .hover(|d| d.bg(ui::hover_strong())).child(icon("x", ui::muted()))
+                        .on_click(cx.listener(|v, _, _, cx| { v.save_offer = None; cx.notify(); })))))
+            .when_some(vault::origin_of(&cur.url).filter(|o| live && cur.login && self.save_offer.is_none() && match &self.vault_has {
                 Some(has) => has.iter().any(|(s, _)| vault::same_site(s, o)),
                 None => vault::exists(),
             }), |d, o| {

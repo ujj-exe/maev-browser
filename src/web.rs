@@ -35,6 +35,13 @@ if (window === top) {
   const check = () => { const on = [...document.querySelectorAll('input[type=password]')].some(e => e.offsetParent && !e.disabled); if (on !== had) { had = on; m.postMessage('l' + (on ? 1 : 0)); } };
   new MutationObserver(() => { clearTimeout(check.t); check.t = setTimeout(check, 400); }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['type', 'style', 'class', 'hidden'] });
   check();
+  // Sign-in submitted: the username and password, so Maev can offer to save them to the vault.
+  const grab = () => { const p = [...document.querySelectorAll('input[type=password]')].find(e => e.value && e.offsetParent); if (!p) return;
+    const u = [...(p.form || document).querySelectorAll('input')].filter(e => e !== p && e.value && !/hidden|password|checkbox|radio|submit|button/.test(e.type) && (e.compareDocumentPosition(p) & 4)).pop();
+    m.postMessage('s' + JSON.stringify([u ? u.value : '', p.value])); };
+  addEventListener('submit', grab, true);
+  addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.type === 'password') grab(); }, true);
+  addEventListener('click', e => { if (e.target.closest && e.target.closest('button,[type=submit],[role=button]')) grab(); }, true);
 }";
 /// Reports the page's favicon, preferring PNG/SVG over .ico (gpui can't decode most .ico files).
 const ICON_JS: &str = "const l = [...document.querySelectorAll('link[rel~=icon]')].map(l => l.href);
@@ -49,6 +56,13 @@ thread_local! {
     static TABS: RefCell<HashMap<i32, Retained<WKWebView>>> = RefCell::new(HashMap::new());
     static HANDLER: RefCell<Option<Retained<Handler>>> = const { RefCell::new(None) };
     /// (your tabs, the agent's tab): the agent's has the page helper's key counter and no throttling.
+    /// Saved zoom by site (host without www.).
+    static ZOOMS: RefCell<HashMap<String, f64>> = RefCell::new(serde_json::from_str(&crate::pref("zoom")).unwrap_or_default());
+    /// Private tabs by id, and their shared setup (one throwaway data store for this run).
+    static PRIVATE: RefCell<std::collections::HashSet<i32>> = RefCell::new(Default::default());
+    static PRIVATE_CFG: RefCell<Option<Retained<WKWebViewConfiguration>>> = const { RefCell::new(None) };
+    /// When each tab's page last crashed, so a page that keeps crashing isn't reloaded forever.
+    static CRASHED: RefCell<HashMap<i32, std::time::Instant>> = RefCell::new(HashMap::new());
     static CONFIGS: RefCell<Option<(Retained<WKWebViewConfiguration>, Retained<WKWebViewConfiguration>)>> = const { RefCell::new(None) };
     static AGENT: RefCell<Option<Tab>> = const { RefCell::new(None) };
     /// Your tab, driven by Maev's tools while the ⌃⌥ bar is open (instead of the agent's).
@@ -94,8 +108,18 @@ impl Tab {
     /// +1 in, -1 out, 0 back to 100%, in Safari's steps.
     pub fn zoom(&self, d: i32) {
         let z = unsafe { self.wv.pageZoom() };
-        unsafe { self.wv.setPageZoom(match d { 1 => (z * 1.1).min(3.), -1 => (z / 1.1).max(0.3), _ => 1. }) };
+        let z = match d { 1 => (z * 1.1).min(3.), -1 => (z / 1.1).max(0.3), _ => 1. };
+        unsafe { self.wv.setPageZoom(z) };
+        // Remembered per site, like Safari; private tabs leave no trace.
+        if let Some(h) = host(&self.wv).filter(|_| !self.private()) {
+            ZOOMS.with_borrow_mut(|m| {
+                if (z - 1.).abs() < 0.01 { m.remove(&h); } else { m.insert(h, z); }
+                crate::set_pref("zoom", &serde_json::to_string(&*m).unwrap_or_default());
+            });
+        }
     }
+    /// A private tab: its own cookies and storage, gone when Maev quits; no history.
+    pub fn private(&self) -> bool { PRIVATE.with_borrow(|p| p.contains(&self.id)) }
     /// Reload skipping the cache, for a site that got stuck.
     pub fn reload_fresh(&self) { unsafe { self.wv.reloadFromOrigin() }; }
     pub fn zoom_level(&self) -> f64 { unsafe { self.wv.pageZoom() } }
@@ -126,6 +150,7 @@ impl Tab {
         unsafe { self.wv.stopLoading() };
         self.wv.removeFromSuperview();
         TABS.with_borrow_mut(|t| t.remove(&self.id));
+        PRIVATE.with_borrow_mut(|p| p.remove(&self.id));
         LOADS.with_borrow_mut(|l| l.remove(&self.id));
     }
     /// The page has the camera or microphone on (a call): it must never be put to sleep.
@@ -150,16 +175,28 @@ pub fn file_url(p: &std::path::Path) -> Option<String> {
     NSURL::fileURLWithPath(&ns(&p.to_string_lossy())).absoluteString().map(|s| s.to_string())
 }
 
-pub fn new_tab(url: &str, parent: *mut std::ffi::c_void) -> Tab {
-    let t = make(false);
+pub fn new_tab(url: &str, parent: *mut std::ffi::c_void) -> Tab { new_tab_in(url, parent, false) }
+
+pub fn new_tab_in(url: &str, parent: *mut std::ffi::c_void, private: bool) -> Tab {
+    let t = make_in(false, private);
     if let Some(p) = unsafe { (parent as *mut NSView).as_ref() } { p.addSubview(&t.wv); }
     t.load_url(url);
     t
 }
 
-fn make(agent: bool) -> Tab {
+fn make(agent: bool) -> Tab { make_in(agent, false) }
+
+fn make_in(agent: bool, private: bool) -> Tab {
     let mtm = mtm();
-    let cfg = CONFIGS.with_borrow(|c| c.as_ref().map(|c| if agent { c.1.clone() } else { c.0.clone() })).expect("web::start first");
+    let mut cfg = CONFIGS.with_borrow(|c| c.as_ref().map(|c| if agent { c.1.clone() } else { c.0.clone() })).expect("web::start first");
+    if private {
+        cfg = PRIVATE_CFG.with_borrow_mut(|p| p.get_or_insert_with(|| {
+            // Same scripts, rules and settings (the copy shares the content controller), a store that never touches disk.
+            let c: Retained<WKWebViewConfiguration> = unsafe { msg_send![&*cfg, copy] };
+            unsafe { c.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm)) };
+            c
+        }).clone());
+    }
     let wv = unsafe { WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), NSRect::new(NSPoint::new(0., 0.), NSSize::new(AGENT_W, AGENT_H)), &cfg) };
     let h = HANDLER.with_borrow(|h| h.clone()).unwrap();
     unsafe {
@@ -173,6 +210,7 @@ fn make(agent: bool) -> Tab {
     let id = NEXT.get();
     NEXT.set(id + 1);
     TABS.with_borrow_mut(|t| t.insert(id, wv.clone()));
+    if private { PRIVATE.with_borrow_mut(|p| p.insert(id)); }
     Tab { id, wv }
 }
 
@@ -264,7 +302,15 @@ pub fn loads(id: i32) -> (u32, Option<String>) { LOADS.with_borrow(|l| l.get(&id
 /// (page loads started, committed) in this tab.
 pub fn navs(id: i32) -> (u32, u32) { LOADS.with_borrow(|l| l.get(&id).map_or((0, 0), |l| (l.2, l.3))) }
 
+fn host(wv: &WKWebView) -> Option<String> {
+    unsafe { wv.URL() }.and_then(|u| u.host()).map(|h| h.to_string().trim_start_matches("www.").to_string()).filter(|h| !h.is_empty())
+}
+
 fn committed(wv: &WKWebView) {
+    if !is_agent(wv) {
+        let z = host(wv).and_then(|h| ZOOMS.with_borrow(|m| m.get(&h).copied())).unwrap_or(1.);
+        if (unsafe { wv.pageZoom() } - z).abs() > 0.001 { unsafe { wv.setPageZoom(z) }; }
+    }
     if let Some(id) = id_of(wv) { LOADS.with_borrow_mut(|l| l.entry(id).or_default().3 += 1); }
 }
 
@@ -480,6 +526,15 @@ define_class!(
             match s.split_at_checked(1) {
                 Some(("a", on)) => { let on = on == "1"; if crate::PAGES.with_borrow(|p| p.get(&id).map(|p| p.audible)) != Some(on) { crate::page(id, |p| p.audible = on); } }
                 Some(("i", url)) => { let url = url.to_string(); crate::page(id, |p| p.icon = url); }
+                Some(("s", json)) => {
+                    let Some(wv) = (unsafe { msg.webView() }) else { return };
+                    // The site comes from the browser, never from the page; private tabs aren't offered.
+                    let origin = unsafe { wv.URL() }.and_then(|u| u.absoluteString()).and_then(|u| crate::vault::origin_of(&u.to_string()));
+                    if let (Some(origin), false) = (origin, is_private(&wv)) && let Ok([user, pass]) = serde_json::from_str::<[String; 2]>(json) && !pass.is_empty() {
+                        crate::SAVE_OFFER.with_borrow_mut(|o| *o = Some((id, origin, user, zeroize::Zeroizing::new(pass))));
+                        crate::DIRTY.set(true);
+                    }
+                }
                 Some(("l", on)) => { let on = on == "1"; if crate::PAGES.with_borrow(|p| p.get(&id).map(|p| p.login)) != Some(on) { crate::page(id, |p| p.login = on); } }
                 Some(("e", on)) => { let on = on == "1"; crate::page(id, |p| p.edited = on); }
                 Some(("f", _)) => crate::clicked(id),
@@ -500,7 +555,8 @@ define_class!(
             else if agent_tab().is_some_and(|a| std::ptr::eq(&*a.wv, wv)) { unsafe { wv.loadRequest(&req) }; }
             else if let Some(u) = req.URL().and_then(|u| u.absoluteString()) {
                 let bg = unsafe { action.modifierFlags() }.contains(NSEventModifierFlags::Command) || unsafe { action.buttonNumber() } == 2;
-                (if bg { &crate::BACKGROUND } else { &crate::POPUPS }).with_borrow_mut(|p| p.push(u.to_string()));
+                if is_private(wv) { crate::PRIVATE_LINKS.with_borrow_mut(|p| p.push((u.to_string(), bg))); }
+                else { (if bg { &crate::BACKGROUND } else { &crate::POPUPS }).with_borrow_mut(|p| p.push(u.to_string())); }
                 crate::DIRTY.set(true);
             }
             None
@@ -543,6 +599,13 @@ define_class!(
         }
 
         /// ponytail: the agent's confirm() dialogs are declined (safe default); answer them per task if agents get stuck.
+        #[unsafe(method(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))]
+        fn text_input(&self, wv: &WKWebView, msg: &NSString, def: Option<&NSString>, f: &WKFrameInfo, done: &block2::DynBlock<dyn Fn(*mut NSString)>) {
+            if is_agent(wv) { return done.call((std::ptr::null_mut(),)); }
+            let field = field(false, "", &def.map(|d| d.to_string()).unwrap_or_default(), 0.);
+            let answer = ask_with(&host_of(f), &msg.to_string(), &field, &field).then(|| field.stringValue());
+            done.call((answer.map_or(std::ptr::null_mut(), |s| Retained::as_ptr(&s) as *mut NSString),));
+        }
         #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
         fn confirm(&self, wv: &WKWebView, msg: &NSString, f: &WKFrameInfo, done: &block2::DynBlock<dyn Fn(Bool)>) {
             let ok = !is_agent(wv) && ask(&host_of(f), &msg.to_string(), "OK", Some("Cancel"));
@@ -562,12 +625,49 @@ define_class!(
             let link = unsafe { action.navigationType() } == WKNavigationType::LinkActivated;
             let http = unsafe { action.request() }.URL().and_then(|u| u.absoluteString()).map(|s| s.to_string()).filter(|s| s.starts_with("http"));
             if bg && link && !agent_tab().is_some_and(|a| std::ptr::eq(&*a.wv, wv)) && let Some(u) = http {
-                crate::BACKGROUND.with_borrow_mut(|b| b.push(u));
+                if is_private(wv) { crate::PRIVATE_LINKS.with_borrow_mut(|b| b.push((u, true))); } else { crate::BACKGROUND.with_borrow_mut(|b| b.push(u)); }
                 crate::DIRTY.set(true);
                 return decide.call((WKNavigationActionPolicy::Cancel,));
             }
             if main && !download && !jump { if let Some(id) = id_of(wv) { LOADS.with_borrow_mut(|l| l.entry(id).or_default().2 += 1); } }
             decide.call((if download { WKNavigationActionPolicy::Download } else { WKNavigationActionPolicy::Allow },));
+        }
+        /// A page's process died (memory, a bad site): reload it, unless it crashed again within 10 s.
+        #[unsafe(method(webViewWebContentProcessDidTerminate:))]
+        fn crashed(&self, wv: &WKWebView) {
+            let Some(id) = id_of(wv) else { return };
+            let again = CRASHED.with_borrow_mut(|c| c.insert(id, std::time::Instant::now()).is_some_and(|t| t.elapsed().as_secs() < 10));
+            if !again { unsafe { wv.reload() }; }
+        }
+        /// Sites that sign in with the browser's own dialog (routers, NAS, some company sites): ask for a username and password.
+        /// Everything else (certificates) gets WebKit's default handling.
+        #[unsafe(method(webView:didReceiveAuthenticationChallenge:completionHandler:))]
+        fn challenge(&self, wv: &WKWebView, ch: &NSURLAuthenticationChallenge, done: &block2::DynBlock<dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential)>) {
+            // WebKit passes a WKNSURLAuthenticationChallenge wrapper that only forwards these messages; objc2's debug
+            // checks panic on it ("method not found"), so talk to the real challenge it forwards to.
+            let real: Option<Retained<NSURLAuthenticationChallenge>> = unsafe { msg_send![ch, forwardingTargetForSelector: sel!(protectionSpace)] };
+            let ch = real.as_deref().unwrap_or(ch);
+            let space = ch.protectionSpace();
+            let method = space.authenticationMethod();
+            let login = unsafe { [NSURLAuthenticationMethodHTTPBasic, NSURLAuthenticationMethodHTTPDigest, NSURLAuthenticationMethodNTLM] }.iter().any(|m| &*method == *m);
+            if !login { return done.call((NSURLSessionAuthChallengeDisposition::PerformDefaultHandling, std::ptr::null_mut())); }
+            // Agents can't answer dialogs; and after three wrong tries, stop asking.
+            if is_agent(wv) || ch.previousFailureCount() >= 3 {
+                return done.call((NSURLSessionAuthChallengeDisposition::CancelAuthenticationChallenge, std::ptr::null_mut()));
+            }
+            let host = space.host().to_string();
+            let mut info = space.realm().map(|r| format!("“{r}”")).unwrap_or_default();
+            if !space.receivesCredentialSecurely() { info.push_str("\nThis site isn't secure: your password will be sent unencrypted."); }
+            let box_ = NSView::initWithFrame(NSView::alloc(mtm()), NSRect::new(NSPoint::new(0., 0.), NSSize::new(260., 56.)));
+            let (user, pass) = (field(false, "Username", "", 32.), field(true, "Password", "", 0.));
+            box_.addSubview(&user);
+            box_.addSubview(&pass);
+            if ask_with(&format!("Sign in to {host}"), info.trim(), &box_, &user) {
+                let cred = NSURLCredential::credentialWithUser_password_persistence(&user.stringValue(), &pass.stringValue(), NSURLCredentialPersistence::ForSession);
+                done.call((NSURLSessionAuthChallengeDisposition::UseCredential, Retained::as_ptr(&cred) as *mut _));
+            } else {
+                done.call((NSURLSessionAuthChallengeDisposition::CancelAuthenticationChallenge, std::ptr::null_mut()));
+            }
         }
         /// Anything WebKit can't show is saved instead, like Safari.
         #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
@@ -616,9 +716,34 @@ thread_local! {
     static ALLOWED: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
 }
 
+fn is_private(wv: &WKWebView) -> bool { id_of(wv).is_some_and(|id| PRIVATE.with_borrow(|p| p.contains(&id))) }
+
 fn is_agent(wv: &WKWebView) -> bool { agent_tab().is_some_and(|a| std::ptr::eq(&*a.wv, wv)) }
 
 fn host_of(f: &WKFrameInfo) -> String { unsafe { f.securityOrigin().host() }.to_string() }
+
+/// A 260-wide text field (secure for passwords) at height `y` in its box.
+fn field(secure: bool, placeholder: &str, value: &str, y: f64) -> Retained<NSTextField> {
+    let frame = NSRect::new(NSPoint::new(0., y), NSSize::new(260., 24.));
+    let f = if secure { Retained::into_super(NSSecureTextField::initWithFrame(NSSecureTextField::alloc(mtm()), frame)) }
+            else { NSTextField::initWithFrame(NSTextField::alloc(mtm()), frame) };
+    f.setPlaceholderString(Some(&ns(placeholder)));
+    f.setStringValue(&ns(value));
+    f
+}
+
+/// A native dialog with `extra` (fields) under the text, OK and Cancel; `first` gets the keyboard. True for OK.
+fn ask_with(title: &str, info: &str, extra: &NSView, first: &NSView) -> bool {
+    let a = NSAlert::new(mtm());
+    a.setMessageText(&ns(title));
+    a.setInformativeText(&ns(info));
+    a.addButtonWithTitle(&ns("OK"));
+    a.addButtonWithTitle(&ns("Cancel"));
+    a.setAccessoryView(Some(extra));
+    a.layout();
+    a.window().setInitialFirstResponder(Some(first));
+    a.runModal() == NSAlertFirstButtonReturn
+}
 
 /// A native dialog; true for the first button.
 fn ask(title: &str, info: &str, yes: &str, no: Option<&str>) -> bool {
