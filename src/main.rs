@@ -374,7 +374,9 @@ impl Maev {
         // shortcut: polling, not KVO; a few property reads per tab per tick.
         let pump = cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(33)).await;
-            if this.update_in(cx, |v, window, cx| v.poll_frame(window, cx)).is_err() { break; }
+            // This window, not update_in's "window Maev last drew in": the bar draws Maev's state too, and pages
+            // created or sized against the bar's window went into the bar.
+            if !matches!(cx.update(|window, cx| this.update(cx, |v, cx| v.poll_frame(window, cx))), Ok(Ok(()))) { break; }
         });
         let vs = window.viewport_size();
         VIEW.set(((f32::from(vs.width) - SIDEBAR - INSET) as i32, (f32::from(vs.height) - TOOLBAR - INSET) as i32, window.scale_factor()));
@@ -793,7 +795,10 @@ impl Maev {
                 let hit = self.split.iter().copied().find(|&j| self.tabs[j].as_ref().is_some_and(|b| b.identifier() == id));
                 if let Some(j) = hit.filter(|&j| j != self.active) { self.activate(j, window, cx); }
             }
-            for url in POPUPS.take() { self.new_tab(window, cx); self.open_url(&url, window, cx); }
+            let links = POPUPS.take();
+            // A link from another app: come to the front (macOS no longer does it for us). Page popups: already in front.
+            if !links.is_empty() { cx.activate(true); window.activate_window(); }
+            for url in links { self.new_tab(window, cx); self.open_url(&url, window, cx); }
             if AGENT_TAB.take() {
                 self.new_tab(window, cx);
                 self.tabs[self.active] = Some(web::new_tab("about:blank", native::content_view(window)));
