@@ -26,7 +26,7 @@ fn built() -> Option<String> {
 
 fn newer(built: &str, latest: &str) -> bool { latest.len() == 40 && latest != built }
 
-/// Checks at launch, then every 6 hours (well under GitHub's 60 unauthenticated calls an hour).
+/// Checks at launch, then every hour (well under GitHub's 60 unauthenticated calls an hour).
 pub fn watch() {
     let Some(b) = built() else { return };
     std::thread::spawn(move || loop {
@@ -36,7 +36,7 @@ pub fn watch() {
                 if newer(&b, String::from_utf8_lossy(&o.stdout).trim()) { STATE.store(AVAILABLE, Relaxed); }
             }
         }
-        std::thread::sleep(Duration::from_secs(6 * 3600));
+        std::thread::sleep(Duration::from_secs(3600));
     });
 }
 
