@@ -43,7 +43,7 @@ const PINNED: [(&str, &str, &str); 3] = [
 ];
 
 #[derive(Default, Clone)]
-struct PageInfo { url: String, title: String, icon: String, loading: bool, back: bool, fwd: bool, audible: bool, muted: bool, edited: bool }
+struct PageInfo { url: String, title: String, icon: String, loading: bool, back: bool, fwd: bool, audible: bool, muted: bool, edited: bool, login: bool }
 
 #[derive(Default, Clone)]
 struct Download { id: u32, name: String, path: String, received: i64, total: i64, done: bool, canceled: bool }
@@ -88,6 +88,8 @@ thread_local! {
     /// Links ⌘-clicked or middle-clicked: opened as tabs behind the open one.
     static BACKGROUND: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// A choice from a tab's right-click menu: (tab, item).
+    /// The login picked from several for one site: (tab id, item).
+    static LOGIN_PICK: RefCell<Option<(i32, vault::Item)>> = const { RefCell::new(None) };
     static TAB_PICK: Cell<Option<(usize, &'static str)>> = const { Cell::new(None) };
     static AGENT_TAB: Cell<bool> = const { Cell::new(false) };
     /// Downloads this session, in start order; updated by WebKit's download delegate.
@@ -160,6 +162,8 @@ struct Maev {
     used: Vec<u64>,
     /// Addresses of closed tabs, newest last, for ⌘⇧T.
     closed: Vec<String>,
+    /// (site, username) of every vault login, known once the vault was unlocked this run; None before.
+    vault_has: Option<Vec<(String, String)>>,
     /// Last check for tabs to put to sleep.
     swept: u64,
     /// The agent whose chat fills the page area (opened from the sidebar's Agents); chats are not tabs.
@@ -467,7 +471,7 @@ impl Maev {
             _ => {}
         });
         // Agent CLIs are children of Maev: end them with it.
-        let quit = cx.on_app_quit(|v: &mut Self, _| { for t in &v.tasks { t.close(); } async {} });
+        let quit = cx.on_app_quit(|v: &mut Self, _| { web::save_cookies(); for t in &v.tasks { t.close(); } async {} });
         if home { input.update(cx, |i, cx| i.focus(window, cx)); }
         Self::fetch_pinned(cx);
         let mut this = Self { tabs: vec![None], active: 0, favicons: vec![None; PINNED.len()], icons: HashMap::new(),
@@ -475,7 +479,7 @@ impl Maev {
             settings: None, engine: ENGINES.iter().position(|e| e.0 == pref("search").trim()).unwrap_or(0),
             restore: pref("restore").trim() != "0", top_tabs: pref("top_tabs").trim() == "1", session: String::new(),
             history: load_history(), addr_typed: String::new(), addr_fill: None, panel: false, float: None, bar_shut: None, drive_tab: None, agent_url: String::new(), seen: HashMap::new(), hist_q, cleared: [false; 3],
-            tasks: runner::load_all(pref("ask_first").trim() != "0"), tab_task: vec![None], asleep: vec![None], used: vec![now_secs()], closed: Vec::new(), swept: 0, chat: None, live: 0, live_at: (16., 16.), live_drag: None, ask_first: pref("ask_first").trim() != "0", reply,
+            tasks: runner::load_all(pref("ask_first").trim() != "0"), tab_task: vec![None], asleep: vec![None], used: vec![now_secs()], closed: Vec::new(), vault_has: None, swept: 0, chat: None, live: 0, live_at: (16., 16.), live_drag: None, ask_first: pref("ask_first").trim() != "0", reply,
             open_steps: Default::default(), steps_scroll: ScrollHandle::new(), seen_steps: 0,
             clock: Default::default(), toasts: Default::default(), slide: Default::default(), slide_for: String::new(),
             toggle: blocks::Toggle::new(pref("ask_first").trim() != "0"), roll_timer: Default::default(), roll_ctx: Default::default(), ctx_shown: 0.,
@@ -801,6 +805,50 @@ impl Maev {
         cx.notify();
     }
 
+    /// The toolbar's sign-in button: Touch ID, then the site's login from the vault into the page.
+    /// Several logins for the site: a menu to pick one.
+    fn sign_in(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(b) = self.page_browser() else { return };
+        let Some(origin) = vault::origin_of(&self.info(Some(&b)).url) else { return };
+        let (id, view) = (b.identifier(), native::content_view(window) as usize);
+        let (x, y) = (f32::from(at.x) as f64, f32::from(at.y) as f64 + 18.);
+        let o = origin.clone();
+        let task = cx.background_executor().spawn(async move {
+            vault::touch_id(&format!("sign in on {o}")).map_err(|e| format!("Not unlocked: {e}"))?;
+            Ok::<_, String>((vault::entries()?, vault::for_site(&o)?))
+        });
+        cx.spawn(async move |this, cx| {
+            let r = task.await;
+            this.update(cx, |v, cx| {
+                match r {
+                    Err(e) => { vault::log("user", "", &origin, &e); v.toasts.push("key-round", "Not signed in".into(), e, None); }
+                    Ok((all, mut here)) => {
+                        v.vault_has = Some(all.into_iter().map(|x| (x.1, x.2)).collect());
+                        match here.len() {
+                            0 => v.toasts.push("key-round", format!("Nothing saved for {}", domain(&origin)), "Add it in Settings → Vault".into(), None),
+                            1 => v.fill_login(id, here.remove(0)),
+                            _ => {
+                                // The menu runs its own event loop: open it from the main queue, outside gpui's handling.
+                                dispatch2::DispatchQueue::main().exec_async(move || {
+                                    let names: Vec<String> = here.iter().map(|i| if i.user.is_empty() { i.name.clone() } else { i.user.clone() }).collect();
+                                    let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+                                    if let Some(k) = native::popup_menu(view as *mut _, &refs, x, y) { LOGIN_PICK.set(Some((id, here.swap_remove(k)))); DIRTY.set(true); }
+                                });
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            }).ok();
+        }).detach();
+    }
+
+    fn fill_login(&mut self, id: i32, it: vault::Item) {
+        let ok = web::fill_login(id, &it.origin, &it.user, &it.secret);
+        vault::log("user", &it.name, &it.origin, if ok { "filled sign-in" } else { "page changed site, not filled" });
+        if !ok { self.toasts.push("key-round", "Not filled".into(), "The page changed site".into(), None); }
+    }
+
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.finding = false;
         if let Some(b) = self.page_browser() { window.focus(&self.focus, cx); b.focus(); }
@@ -916,6 +964,7 @@ impl Maev {
             // A link from another app: come to the front (macOS no longer does it for us). Page popups: already in front.
             if !links.is_empty() { cx.activate(true); window.activate_window(); }
             for url in links { self.new_tab(window, cx); self.open_url(&url, window, cx); }
+            if let Some((id, it)) = LOGIN_PICK.take() { self.fill_login(id, it); }
             if let Some((i, act)) = TAB_PICK.take() { self.tab_action(i, act, window, cx); }
             for url in BACKGROUND.take() { self.background_tab(url); cx.notify(); }
             if AGENT_TAB.take() {
@@ -1472,6 +1521,16 @@ impl gpui_kit::Render for Maev {
                     .child(if running { format!("{} is working", t.title) } else { format!("Open {}", t.title) })
                     .on_click(cx.listener(move |v, _, window, cx| v.open_task(k, window, cx))))
             })
+            .when_some(vault::origin_of(&cur.url).filter(|o| live && cur.login && match &self.vault_has {
+                Some(has) => has.iter().any(|(s, _)| vault::same_site(s, o)),
+                None => vault::exists(),
+            }), |d, o| {
+                let users: Vec<&str> = self.vault_has.iter().flatten().filter(|(s, _)| vault::same_site(s, &o)).map(|(_, u)| u.as_str()).collect();
+                let label = match users[..] { [u] if !u.is_empty() => format!("Sign in as {u}"), _ => "Sign in from vault".into() };
+                d.child(div().id("sign-in").h(px(30.)).pl_2().pr_3().rounded_full().bg(ui::hover()).flex().items_center().gap_1p5().text_sm().text_color(ui::text())
+                    .cursor_pointer().hover(|d| d.bg(ui::hover_strong())).child(icon("key-round", rgb(ui::BLUE))).child(label)
+                    .on_click(cx.listener(|v, e: &ClickEvent, window, cx| v.sign_in(e.position(), window, cx))))
+            })
             .when_some(self.page_browser().map(|b| b.zoom_level()).filter(|z| live && (z - 1.).abs() > 0.01), |d, z| d
                 .child(div().id("zoom").h(px(26.)).px_2().rounded(px(8.)).bg(ui::hover()).flex().items_center().text_xs().text_color(ui::text())
                     .cursor_pointer().hover(|d| d.bg(ui::hover_strong())).child(format!("{:.0}%", z * 100.))
@@ -1811,7 +1870,7 @@ impl Maev {
                                     .child(Icon::empty().path("icons/trash.svg").size_3p5().text_color(ui::muted()))
                                     .on_click(cx.listener(move |v, _, _, cx| {
                                         v.vault_msg = Some(vault::remove(&name, "user").unwrap_or_else(|e| e));
-                                        v.vault_items = vault::entries().unwrap_or_default();
+                                        v.vault_items = vault::entries().unwrap_or_default(); v.vault_has = Some(v.vault_items.iter().map(|x| (x.1.clone(), x.2.clone())).collect());
                                         cx.notify();
                                     })))
                         }).collect();
@@ -2060,7 +2119,7 @@ impl Maev {
             this.update(cx, |v, cx| {
                 if v.vault_state != 1 { return; } // left the screen meanwhile
                 match r {
-                    Ok(items) => { (v.vault_state, v.vault_items, v.vault_msg, v.vault_made) = (2, items, None, vault::exists()); }
+                    Ok(items) => { v.vault_has = Some(items.iter().map(|x| (x.1.clone(), x.2.clone())).collect()); (v.vault_state, v.vault_items, v.vault_msg, v.vault_made) = (2, items, None, vault::exists()); }
                     Err(e) => { v.vault_state = 3; v.vault_msg = Some(e); }
                 }
                 cx.notify();
@@ -2091,7 +2150,7 @@ impl Maev {
         match r {
             Ok(m) => {
                 for k in 1..5 { self.vin[k].update(cx, |i, cx| i.set_value("", window, cx)); }
-                self.vault_items = vault::entries().unwrap_or_default();
+                self.vault_items = vault::entries().unwrap_or_default(); self.vault_has = Some(self.vault_items.iter().map(|x| (x.1.clone(), x.2.clone())).collect());
                 self.vault_msg = Some(m);
                 self.vault_made = true;
             }

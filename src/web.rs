@@ -29,7 +29,13 @@ for (const e of ['play', 'pause', 'ended', 'volumechange']) document.addEventLis
 m.postMessage('a0');
 if (window === top) m.postMessage('e0');
 addEventListener('input', e => { if (e.isTrusted) m.postMessage('e1'); }, { capture: true, once: true });
-addEventListener('mousedown', () => m.postMessage('f'), true);";
+addEventListener('mousedown', () => m.postMessage('f'), true);
+if (window === top) {
+  let had = null;
+  const check = () => { const on = [...document.querySelectorAll('input[type=password]')].some(e => e.offsetParent && !e.disabled); if (on !== had) { had = on; m.postMessage('l' + (on ? 1 : 0)); } };
+  new MutationObserver(() => { clearTimeout(check.t); check.t = setTimeout(check, 400); }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['type', 'style', 'class', 'hidden'] });
+  check();
+}";
 /// Reports the page's favicon, preferring PNG/SVG over .ico (gpui can't decode most .ico files).
 const ICON_JS: &str = "const l = [...document.querySelectorAll('link[rel~=icon]')].map(l => l.href);
 window.webkit.messageHandlers.maev.postMessage('i' + (l.find(u => !/\\.ico(\\?|$)/.test(u)) || l[0] || location.origin + '/favicon.ico'));";
@@ -272,6 +278,35 @@ fn loaded(wv: &WKWebView, err: Option<&NSError>) {
 // ---------- data ----------
 
 /// Signs out of every site.
+/// Fills a sign-in form in tab `id` (Maev's own script world): the username into the field before the
+/// visible password, then the password. Refuses if the tab is no longer on `origin`.
+/// shortcut: the password passes through a JS string (not wiped) on its way to the page, as the agent's fill does.
+pub fn fill_login(id: i32, origin: &str, user: &str, pass: &str) -> bool {
+    let Some(wv) = TABS.with_borrow(|t| t.get(&id).cloned()) else { return false };
+    let here = unsafe { wv.URL() }.and_then(|u| u.absoluteString()).and_then(|u| crate::vault::origin_of(&u.to_string()));
+    if !here.is_some_and(|h| crate::vault::same_site(origin, &h)) { return false; }
+    let js = format!("(() => {{ const vis = e => e.offsetParent && !e.disabled && !e.readOnly;
+        const p = [...document.querySelectorAll('input[type=password]')].find(vis); if (!p) return false;
+        const set = (el, v) => {{ el.focus(); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v);
+          el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); }};
+        const u = [...(p.form || document).querySelectorAll('input')].filter(e => e !== p && vis(e) && !/hidden|password|checkbox|radio|submit|button/.test(e.type)
+          && (e.type === 'email' || /user|email|login|name/i.test(`${{e.autocomplete}} ${{e.name}} ${{e.id}}`)) && (e.compareDocumentPosition(p) & 4)).pop();
+        const user = {}; if (u && user) set(u, user); set(p, {}); return true; }})()",
+        serde_json::to_string(user).unwrap_or_default(), serde_json::to_string(pass).unwrap_or_default());
+    let world = unsafe { WKContentWorld::worldWithName(&ns(WORLD), mtm()) };
+    unsafe { wv.evaluateJavaScript_inFrame_inContentWorld_completionHandler(&ns(&js), None, &world, None) };
+    true
+}
+
+/// Writes cookies to disk now. WebKit otherwise saves them a while after they change, so a sign-in
+/// was lost if Maev quit, updated or was killed in that window.
+/// shortcut: WebKit's private _flushCookiesToDiskWithCompletionHandler: (no public call); skipped if it goes away.
+pub fn save_cookies() {
+    let store = unsafe { WKWebsiteDataStore::defaultDataStore(mtm()).httpCookieStore() };
+    if !store.respondsToSelector(sel!(_flushCookiesToDiskWithCompletionHandler:)) { return; }
+    let done = RcBlock::new(|| {});
+    let _: () = unsafe { msg_send![&*store, _flushCookiesToDiskWithCompletionHandler: &*done] };
+}
 pub fn clear_cookies() { clear(unsafe { WKWebsiteDataTypeCookies }) }
 pub fn clear_cache() { clear(unsafe { WKWebsiteDataTypeDiskCache }); clear(unsafe { WKWebsiteDataTypeMemoryCache }) }
 fn clear(kind: &NSString) {
@@ -445,6 +480,7 @@ define_class!(
             match s.split_at_checked(1) {
                 Some(("a", on)) => { let on = on == "1"; if crate::PAGES.with_borrow(|p| p.get(&id).map(|p| p.audible)) != Some(on) { crate::page(id, |p| p.audible = on); } }
                 Some(("i", url)) => { let url = url.to_string(); crate::page(id, |p| p.icon = url); }
+                Some(("l", on)) => { let on = on == "1"; if crate::PAGES.with_borrow(|p| p.get(&id).map(|p| p.login)) != Some(on) { crate::page(id, |p| p.login = on); } }
                 Some(("e", on)) => { let on = on == "1"; crate::page(id, |p| p.edited = on); }
                 Some(("f", _)) => crate::clicked(id),
                 _ => {}
@@ -545,7 +581,7 @@ define_class!(
         #[unsafe(method(webView:didCommitNavigation:))]
         fn commit(&self, wv: &WKWebView, _n: Option<&WKNavigation>) { committed(wv) }
         #[unsafe(method(webView:didFinishNavigation:))]
-        fn finished(&self, wv: &WKWebView, _n: Option<&WKNavigation>) { loaded(wv, None) }
+        fn finished(&self, wv: &WKWebView, _n: Option<&WKNavigation>) { loaded(wv, None); save_cookies(); }
         #[unsafe(method(webView:didFailNavigation:withError:))]
         fn failed(&self, wv: &WKWebView, _n: Option<&WKNavigation>, e: &NSError) { loaded(wv, Some(e)) }
         #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]

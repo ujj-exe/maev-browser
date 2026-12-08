@@ -203,7 +203,7 @@ pub fn origin_of(url: &str) -> Option<String> {
 
 /// Same site for the vault: the exact origin, or the same one with or without "www." (one owner).
 /// Other subdomains don't match: they can belong to someone else (user pages, hosted shops).
-fn same_site(saved: &str, here: &str) -> bool {
+pub fn same_site(saved: &str, here: &str) -> bool {
     let bare = |o: &str| o.replacen("://www.", "://", 1);
     saved == here || bare(saved) == bare(here)
 }
@@ -253,6 +253,12 @@ pub fn log(by: &str, name: &str, origin: &str, outcome: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir().join("vault.log")) {
         let _ = writeln!(f, "{}", json!({ "t": t, "by": by, "name": name, "origin": origin, "outcome": outcome }));
     }
+}
+
+/// Every login saved for this site (see same_site), for the browser's own sign-in prompt.
+pub fn for_site(origin: &str) -> Result<Vec<Item>, String> {
+    if !exists() { return Ok(vec![]); }
+    Ok(unlock()?.items.into_iter().filter(|i| same_site(&i.origin, origin)).collect())
 }
 
 // ---------- used by the Vault screen and the CLI ----------
