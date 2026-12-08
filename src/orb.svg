@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <!-- Maev orb. Its four colours come from one base colour; src/orb.rs swaps them per agent. The Z is cut through. -->
+  <defs>
+    <radialGradient id="body" cx="34%" cy="26%" r="82%">
+      <stop offset="0" stop-color="#95BDF8"/><stop offset="0.5" stop-color="#2B7BF0"/><stop offset="1" stop-color="#13376C"/>
+    </radialGradient>
+    <radialGradient id="shine" cx="33%" cy="22%" r="28%">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.8"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="cut" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">
+      <rect width="100" height="100" fill="#FFFFFF"/>
+      <path d="M-3 40 C18 31 52 22 80 19 C91 18 94 25 86 31 L36 66 C28 72 30 75 38 73.5 C56 70 74 66 84 66 C93 66 92 76 87 84 L74 104" fill="none" stroke="#000000" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+    </mask>
+    <clipPath id="ball"><circle cx="50" cy="50" r="47"/></clipPath>
+  </defs>
+  <g mask="url(#cut)">
+    <circle cx="50" cy="50" r="47" fill="url(#body)"/>
+    <path transform="translate(0.6 0.9)" d="M-3 40 C18 31 52 22 80 19 C91 18 94 25 86 31 L36 66 C28 72 30 75 38 73.5 C56 70 74 66 84 66 C93 66 92 76 87 84 L74 104" fill="none" stroke="#B5D1FA" stroke-opacity="0.55" stroke-width="9.5" stroke-linecap="round" stroke-linejoin="round" clip-path="url(#ball)"/>
+    <circle cx="50" cy="50" r="47" fill="url(#shine)"/>
+    <circle cx="50" cy="50" r="46.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="1"/>
+  </g>
+</svg>

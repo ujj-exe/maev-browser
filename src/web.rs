@@ -1,0 +1,543 @@
+//! Pages are system WebKit views (WKWebView) placed in gpui's window: native scrolling, IME, VoiceOver,
+//! a light, shared engine. The agent's own tab lives in an invisible window while you're not looking at it,
+//! with WebKit's throttling switched off, so it runs at full speed in the background.
+//! Everything here runs on the main thread.
+
+use block2::RcBlock;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, Bool, ProtocolObject, Sel};
+use objc2::{ClassType, MainThreadMarker, Message, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::*;
+use objc2_foundation::*;
+use objc2_web_kit::*;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+
+/// Maev's own script world: page scripts can't see or change anything in it, and only it can message Maev.
+pub const WORLD: &str = "maev";
+
+/// Agent tab size while you're not looking at it.
+const AGENT_W: f64 = 1440.;
+const AGENT_H: f64 = 900.;
+
+/// Reports media start/stop and typing into the page (both keep a tab awake), and counts key-ups (so the agent knows its keys landed).
+const WATCH_JS: &str = "window.__maevKeys = 0; addEventListener('keyup', () => window.__maevKeys++, true);
+const m = window.webkit.messageHandlers.maev, r = () => m.postMessage('a' + ([...document.querySelectorAll('video,audio')].some(v => !v.paused && !v.muted) ? 1 : 0));
+for (const e of ['play', 'pause', 'ended', 'volumechange']) document.addEventListener(e, r, true);
+m.postMessage('a0');
+if (window === top) m.postMessage('e0');
+addEventListener('input', e => { if (e.isTrusted) m.postMessage('e1'); }, { capture: true, once: true });";
+/// Reports the page's favicon, preferring PNG/SVG over .ico (gpui can't decode most .ico files).
+const ICON_JS: &str = "const l = [...document.querySelectorAll('link[rel~=icon]')].map(l => l.href);
+window.webkit.messageHandlers.maev.postMessage('i' + (l.find(u => !/\\.ico(\\?|$)/.test(u)) || l[0] || location.origin + '/favicon.ico'));";
+
+#[derive(Clone)]
+pub struct Tab { id: i32, wv: Retained<WKWebView> }
+
+thread_local! {
+    static NEXT: Cell<i32> = const { Cell::new(1) };
+    /// Every live tab by id, to find a tab from a delegate callback.
+    static TABS: RefCell<HashMap<i32, Retained<WKWebView>>> = RefCell::new(HashMap::new());
+    static HANDLER: RefCell<Option<Retained<Handler>>> = const { RefCell::new(None) };
+    /// (your tabs, the agent's tab): the agent's has the page helper's key counter and no throttling.
+    static CONFIGS: RefCell<Option<(Retained<WKWebViewConfiguration>, Retained<WKWebViewConfiguration>)>> = const { RefCell::new(None) };
+    static AGENT: RefCell<Option<Tab>> = const { RefCell::new(None) };
+    /// Your tab, driven by Maev's tools while the ⌃⌥ bar is open (instead of the agent's).
+    static DRIVE: RefCell<Option<Tab>> = const { RefCell::new(None) };
+    /// Where the agent's tab waits while you're elsewhere: an invisible window that ignores the mouse.
+    static PARK: RefCell<Option<Retained<NSWindow>>> = const { RefCell::new(None) };
+    static DLS: RefCell<Vec<(u32, Retained<WKDownload>)>> = const { RefCell::new(Vec::new()) };
+    /// Per tab: loads finished (or failed) so far, the last failure, page loads started, and started loads
+    /// that showed a page (committed) or failed before it.
+    static LOADS: RefCell<HashMap<i32, (u32, Option<String>, u32, u32)>> = RefCell::new(HashMap::new());
+    static RULES: RefCell<Vec<Retained<WKContentRuleList>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn mtm() -> MainThreadMarker { MainThreadMarker::new().expect("WebKit is main-thread only") }
+fn ns(s: &str) -> Retained<NSString> { NSString::from_str(s) }
+fn id_of(wv: &WKWebView) -> Option<i32> { TABS.with_borrow(|t| t.iter().find(|(_, v)| std::ptr::eq(&***v, wv)).map(|(k, _)| *k)) }
+
+/// Calls a private WebKit setter if this macOS has it.
+fn spi(obj: &AnyObject, sel: &std::ffi::CStr, v: bool) {
+    let sel = Sel::register(sel);
+    if obj.class().responds_to(sel) { unsafe { objc2::runtime::MessageReceiver::send_message::<_, ()>(obj, sel, (Bool::new(v),)) } }
+}
+
+impl Tab {
+    pub fn identifier(&self) -> i32 { self.id }
+    pub fn web(&self) -> &WKWebView { &self.wv }
+    /// The NSView, for placing it in the window.
+    pub fn view(&self) -> *mut std::ffi::c_void { Retained::as_ptr(&self.wv) as *mut _ }
+    pub fn load_url(&self, url: &str) {
+        if let Some(u) = NSURL::URLWithString(&ns(url)) { unsafe { self.wv.loadRequest(&NSURLRequest::requestWithURL(&u)) }; }
+    }
+    pub fn reload(&self) { unsafe { self.wv.reload() }; }
+    pub fn stop_load(&self) { unsafe { self.wv.stopLoading() } }
+    pub fn go_back(&self) { unsafe { self.wv.goBack() }; }
+    pub fn go_forward(&self) { unsafe { self.wv.goForward() }; }
+    /// +1 in, -1 out, 0 back to 100%, in Safari's steps.
+    pub fn zoom(&self, d: i32) {
+        let z = unsafe { self.wv.pageZoom() };
+        unsafe { self.wv.setPageZoom(match d { 1 => (z * 1.1).min(3.), -1 => (z / 1.1).max(0.3), _ => 1. }) };
+    }
+    /// Gives the page the keyboard.
+    pub fn focus(&self) {
+        if let Some(w) = self.wv.window() { w.makeFirstResponder(Some(&self.wv)); }
+    }
+    pub fn close(&self) {
+        unsafe { self.wv.stopLoading() };
+        self.wv.removeFromSuperview();
+        TABS.with_borrow_mut(|t| t.remove(&self.id));
+        LOADS.with_borrow_mut(|l| l.remove(&self.id));
+    }
+    /// The page has the camera or microphone on (a call): it must never be put to sleep.
+    pub fn capturing(&self) -> bool {
+        unsafe { self.wv.cameraCaptureState() != WKMediaCaptureState::None || self.wv.microphoneCaptureState() != WKMediaCaptureState::None }
+    }
+    /// Copies the page's address, title and loading state into PAGES when they changed.
+    pub fn poll(&self) {
+        let wv = &self.wv;
+        let url = unsafe { wv.URL() }.and_then(|u| u.absoluteString()).map(|s| s.to_string()).unwrap_or_default();
+        let title = unsafe { wv.title() }.map(|s| s.to_string()).unwrap_or_default();
+        let (loading, back, fwd) = unsafe { (wv.isLoading(), wv.canGoBack(), wv.canGoForward()) };
+        let same = crate::PAGES.with_borrow(|p| p.get(&self.id).is_some_and(|p| p.url == url && p.title == title && p.loading == loading && p.back == back && p.fwd == fwd));
+        if !same { crate::page(self.id, |p| { p.url = url; p.title = title; p.loading = loading; p.back = back; p.fwd = fwd; }); }
+    }
+}
+
+/// A new page in `parent` (gpui's content view), loading `url`. Placed by the caller.
+pub fn new_tab(url: &str, parent: *mut std::ffi::c_void) -> Tab {
+    let t = make(false);
+    if let Some(p) = unsafe { (parent as *mut NSView).as_ref() } { p.addSubview(&t.wv); }
+    t.load_url(url);
+    t
+}
+
+fn make(agent: bool) -> Tab {
+    let mtm = mtm();
+    let cfg = CONFIGS.with_borrow(|c| c.as_ref().map(|c| if agent { c.1.clone() } else { c.0.clone() })).expect("web::start first");
+    let wv = unsafe { WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), NSRect::new(NSPoint::new(0., 0.), NSSize::new(AGENT_W, AGENT_H)), &cfg) };
+    let h = HANDLER.with_borrow(|h| h.clone()).unwrap();
+    unsafe {
+        wv.setUIDelegate(Some(ProtocolObject::from_ref(&*h)));
+        wv.setNavigationDelegate(Some(ProtocolObject::from_ref(&*h)));
+        wv.setAllowsBackForwardNavigationGestures(true);
+        wv.setAllowsMagnification(true);
+        wv.setInspectable(std::env::var_os("MAEV_DEBUG").is_some());
+    }
+    if agent { spi(&wv, c"_setWindowOcclusionDetectionEnabled:", false); }
+    let id = NEXT.get();
+    NEXT.set(id + 1);
+    TABS.with_borrow_mut(|t| t.insert(id, wv.clone()));
+    Tab { id, wv }
+}
+
+/// Builds the shared setup: user scripts, message handler, Safari's user agent, shield rules.
+pub fn start(shield_on: bool) {
+    let mtm = mtm();
+    let h = Handler::new(mtm);
+    let world = unsafe { WKContentWorld::worldWithName(&ns(WORLD), mtm) };
+    let script = |src: &str, end: bool, main_only: bool| unsafe {
+        WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(WKUserScript::alloc(mtm), &ns(src),
+            if end { WKUserScriptInjectionTime::AtDocumentEnd } else { WKUserScriptInjectionTime::AtDocumentStart }, main_only, &world)
+    };
+    let config = |agent: bool| unsafe {
+        let c = WKWebViewConfiguration::new(mtm);
+        let ucc = WKUserContentController::new(mtm);
+        ucc.addScriptMessageHandler_contentWorld_name(ProtocolObject::from_ref(&*h), &world, &ns("maev"));
+        ucc.addUserScript(&script(WATCH_JS, false, false));
+        ucc.addUserScript(&script(ICON_JS, true, true));
+        if agent { ucc.addUserScript(&script(crate::page::HELPER, true, true)); }
+        c.setUserContentController(&ucc);
+        // Without "Safari" in the user agent, sites like Google serve a lesser page.
+        c.setApplicationNameForUserAgent(Some(&ns("Version/26.0 Safari/605.1.15")));
+        let p = c.preferences();
+        p.setElementFullscreenEnabled(true);
+        if agent {
+            spi(&p, c"_setHiddenPageDOMTimerThrottlingEnabled:", false);
+            spi(&p, c"_setPageVisibilityBasedProcessSuppressionEnabled:", false);
+        }
+        c
+    };
+    CONFIGS.with_borrow_mut(|c| *c = Some((config(false), config(true))));
+    HANDLER.with_borrow_mut(|x| *x = Some(h));
+    load_rules(shield_on);
+}
+
+/// The tab Maev's browser tools act on: yours while the ⌃⌥ bar has it, else the agent's (made on first use).
+pub fn driven() -> Tab {
+    if let Some(t) = DRIVE.with_borrow(|d| d.clone()) { return t; }
+    agent()
+}
+
+pub fn agent() -> Tab {
+    if let Some(t) = AGENT.with_borrow(|a| a.clone()) { return t; }
+    let t = make(true);
+    AGENT.with_borrow_mut(|a| *a = Some(t.clone()));
+    place_agent(None);
+    t
+}
+
+pub fn agent_tab() -> Option<Tab> { AGENT.with_borrow(|a| a.clone()) }
+pub fn set_drive(t: Option<Tab>) { DRIVE.with_borrow_mut(|d| *d = t); }
+pub fn driving() -> bool { DRIVE.with_borrow(|d| d.is_some()) }
+
+/// Shows the agent's tab in `parent` (gpui's content view, you are looking at it), or parks it in the
+/// invisible window at 1440x900, where it keeps running at full speed.
+pub fn place_agent(parent: Option<*mut std::ffi::c_void>) {
+    let Some(t) = agent_tab() else { return };
+    let target: Retained<NSView> = match parent.and_then(|p| unsafe { (p as *mut NSView).as_ref() }) {
+        Some(p) => p.retain(),
+        None => park().contentView().unwrap(),
+    };
+    if unsafe { t.wv.superview() }.is_some_and(|s| s == target) { return; }
+    target.addSubview(&t.wv);
+    if parent.is_none() { t.wv.setFrame(NSRect::new(NSPoint::new(0., 0.), NSSize::new(AGENT_W, AGENT_H))); }
+}
+
+fn park() -> Retained<NSWindow> {
+    PARK.with_borrow_mut(|p| p.get_or_insert_with(|| {
+        let mtm = mtm();
+        let w = unsafe { NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(0., 0.), NSSize::new(AGENT_W, AGENT_H)), NSWindowStyleMask::Titled, NSBackingStoreType::Buffered, false) };
+        unsafe { w.setReleasedWhenClosed(false) };
+        // Ordered in but fully transparent: WebKit treats the page as visible (ordered-out windows get throttled).
+        w.setAlphaValue(0.);
+        w.setIgnoresMouseEvents(true);
+        w.setExcludedFromWindowsMenu(true);
+        w.setCollectionBehavior(NSWindowCollectionBehavior::Transient | NSWindowCollectionBehavior::IgnoresCycle | NSWindowCollectionBehavior::Stationary);
+        w.orderBack(None);
+        w
+    }).clone())
+}
+
+/// Loads finished (or failed) in this tab so far, and the last failure.
+pub fn loads(id: i32) -> (u32, Option<String>) { LOADS.with_borrow(|l| l.get(&id).map(|l| (l.0, l.1.clone())).unwrap_or_default()) }
+/// (page loads started, committed) in this tab.
+pub fn navs(id: i32) -> (u32, u32) { LOADS.with_borrow(|l| l.get(&id).map_or((0, 0), |l| (l.2, l.3))) }
+
+fn committed(wv: &WKWebView) {
+    if let Some(id) = id_of(wv) { LOADS.with_borrow_mut(|l| l.entry(id).or_default().3 += 1); }
+}
+
+fn loaded(wv: &WKWebView, err: Option<&NSError>) {
+    let Some(id) = id_of(wv) else { return };
+    // A load replaced by another one (-999) isn't a failure.
+    let err = err.filter(|e| e.code() != -999).map(|e| e.localizedDescription().to_string());
+    LOADS.with_borrow_mut(|l| { let e = l.entry(id).or_default(); e.0 += 1; e.1 = err; });
+}
+
+// ---------- data ----------
+
+/// Signs out of every site.
+pub fn clear_cookies() { clear(unsafe { WKWebsiteDataTypeCookies }) }
+pub fn clear_cache() { clear(unsafe { WKWebsiteDataTypeDiskCache }); clear(unsafe { WKWebsiteDataTypeMemoryCache }) }
+fn clear(kind: &NSString) {
+    let store = unsafe { WKWebsiteDataStore::defaultDataStore(mtm()) };
+    let set = NSSet::from_slice(&[kind]);
+    unsafe { store.removeDataOfTypes_modifiedSince_completionHandler(&set, &NSDate::distantPast(), &RcBlock::new(|| {})) };
+}
+
+/// Puts imported cookies into WebKit's store; returns how many it took.
+pub fn set_cookies(list: &[crate::import::Cookie]) -> usize {
+    let store = unsafe { WKWebsiteDataStore::defaultDataStore(mtm()).httpCookieStore() };
+    let mut n = 0;
+    for c in list {
+        let mut props: Vec<(&str, Retained<AnyObject>)> = vec![
+            ("Name", ns(&c.name).into()), ("Value", ns(&c.value).into()), ("Domain", ns(&c.host).into()), ("Path", ns(&c.path).into()),
+        ];
+        if c.secure { props.push(("Secure", ns("TRUE").into())); }
+        if c.http_only { props.push(("HttpOnly", ns("TRUE").into())); }
+        match c.same_site { 1 => props.push(("SameSite", ns("lax").into())), 2 => props.push(("SameSite", ns("strict").into())), _ => {} }
+        // Chromium stores expiry as microseconds since 1601.
+        if c.expires > 0 { props.push(("Expires", NSDate::dateWithTimeIntervalSince1970(c.expires as f64 / 1e6 - 11_644_473_600.).into())); }
+        let keys: Vec<Retained<NSString>> = props.iter().map(|(k, _)| ns(k)).collect();
+        let keys: Vec<&NSString> = keys.iter().map(|k| &**k).collect();
+        let vals: Vec<&AnyObject> = props.iter().map(|(_, v)| &**v).collect();
+        let dict = NSDictionary::from_slices(&keys, &vals);
+        let Some(cookie) = (unsafe { NSHTTPCookie::cookieWithProperties(&*(Retained::as_ptr(&dict) as *const NSDictionary<NSHTTPCookiePropertyKey, AnyObject>)) }) else { continue };
+        unsafe { store.setCookie_completionHandler(&cookie, None) };
+        n += 1;
+    }
+    n
+}
+
+// ---------- shield ----------
+
+/// Compiles the block lists into WebKit content rules once (cached by WebKit across launches), then
+/// adds them to every page. WebKit blocks requests and hides elements itself, before they load.
+fn load_rules(on: bool) {
+    std::thread::spawn(move || {
+        let chunks = crate::shield::rule_chunks();
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            let Some(store) = (unsafe { WKContentRuleListStore::defaultStore(mtm()) }) else { return };
+            // Drop compiled sets from older versions of the lists.
+            let keep: Vec<String> = chunks.iter().map(|(id, _)| id.clone()).collect();
+            let store3 = store.clone();
+            let old = RcBlock::new(move |ids: *mut NSArray<NSString>| {
+                let Some(ids) = (unsafe { ids.as_ref() }) else { return };
+                for id in ids.iter().filter(|i| { let i = i.to_string(); i.starts_with("maev-shield") && !keep.contains(&i) }) {
+                    unsafe { store3.removeContentRuleListForIdentifier_completionHandler(Some(&id), Some(&RcBlock::new(|_: *mut NSError| {}))) };
+                }
+            });
+            unsafe { store.getAvailableContentRuleListIdentifiers(Some(&old)) };
+            for (id, json) in chunks {
+                let done = move |list: *mut WKContentRuleList, err: *mut NSError| {
+                    if let Some(e) = unsafe { err.as_ref() } { eprintln!("shield: {}", e.localizedDescription()); }
+                    let Some(list) = (unsafe { list.as_ref() }) else { return };
+                    RULES.with_borrow_mut(|r| r.push(list.retain()));
+                    if on { add_rules(list, true); }
+                };
+                let done = RcBlock::new(done);
+                let id2 = ns(&id);
+                let json = ns(&json);
+                let store2 = store.clone();
+                // Compiled lists are kept by WebKit: compile only when this version isn't there yet.
+                let found = RcBlock::new(move |list: *mut WKContentRuleList, _e: *mut NSError| {
+                    if list.is_null() { unsafe { store2.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(Some(&id2), Some(&json), Some(&done)) }; }
+                    else { done.call((list, std::ptr::null_mut())) }
+                });
+                unsafe { store.lookUpContentRuleListForIdentifier_completionHandler(Some(&ns(&id)), Some(&found)) };
+            }
+        });
+    });
+}
+
+fn add_rules(list: &WKContentRuleList, on: bool) {
+    CONFIGS.with_borrow(|c| if let Some((a, b)) = c { for cfg in [a, b] {
+        let ucc = unsafe { cfg.userContentController() };
+        unsafe { if on { ucc.addContentRuleList(list) } else { ucc.removeContentRuleList(list) } }
+    } });
+}
+
+/// The Privacy page's switch. Pages pick it up on their next load.
+pub fn set_shield(on: bool) {
+    let lists = RULES.with_borrow(|r| r.clone());
+    for l in &lists { add_rules(l, false); if on { add_rules(l, true); } }
+}
+
+// ---------- keys ----------
+
+/// ⌘ shortcuts while a page has the keyboard: edit commands go to the page (there's no Edit menu to route them),
+/// browser shortcuts go to Maev.
+pub fn watch_keys() {
+    let handler = RcBlock::new(|ev: std::ptr::NonNull<NSEvent>| -> *mut NSEvent {
+        let e = unsafe { ev.as_ref() };
+        let f = e.modifierFlags();
+        if !f.contains(NSEventModifierFlags::Command) || f.intersects(NSEventModifierFlags::Control | NSEventModifierFlags::Option) { return ev.as_ptr(); }
+        let page = e.window(mtm()).and_then(|w| w.firstResponder()).is_some_and(|r| r.isKindOfClass(WKWebView::class()));
+        if !page { return ev.as_ptr(); }
+        let shift = f.contains(NSEventModifierFlags::Shift);
+        let k = e.charactersIgnoringModifiers().map(|s| s.to_string().to_lowercase()).unwrap_or_default();
+        let edit = match (k.as_str(), shift) {
+            ("c", false) => Some(sel!(copy:)), ("v", false) => Some(sel!(paste:)), ("x", false) => Some(sel!(cut:)),
+            ("a", false) => Some(sel!(selectAll:)), ("z", false) => Some(sel!(undo:)), ("z", true) => Some(sel!(redo:)),
+            _ => None,
+        };
+        if let Some(action) = edit {
+            unsafe { NSApplication::sharedApplication(mtm()).sendAction_to_from(action, None, None) };
+            return std::ptr::null_mut();
+        }
+        let vk = match k.as_str() { "[" => 0xDB, "]" => 0xDD, "=" | "+" => 0xBB, "-" => 0xBD, s if s.len() == 1 => s.as_bytes()[0].to_ascii_uppercase() as i32, _ => return ev.as_ptr() };
+        let Some(sc) = crate::shortcut_for(vk, shift) else { return ev.as_ptr() };
+        crate::SHORTCUTS.with_borrow_mut(|s| s.push(sc));
+        crate::DIRTY.set(true);
+        std::ptr::null_mut()
+    });
+    let m = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler) };
+    std::mem::forget(m);
+}
+
+// ---------- downloads ----------
+
+/// Updates DOWNLOADS from WebKit's progress counters.
+pub fn poll_downloads() {
+    DLS.with_borrow(|d| for (id, dl) in d {
+        let p: Retained<NSProgress> = unsafe { msg_send![&**dl, progress] };
+        let (got, total) = (p.completedUnitCount(), p.totalUnitCount());
+        crate::DOWNLOADS.with_borrow_mut(|all| if let Some(x) = all.iter_mut().find(|x| x.id == *id) {
+            if x.received != got || x.total != total { x.received = got; x.total = total; crate::DIRTY.set(true); }
+        });
+    });
+}
+
+fn download_started(dl: &WKDownload, h: &Handler) {
+    unsafe { dl.setDelegate(Some(ProtocolObject::from_ref(h))) };
+    let id = DLS.with_borrow(|d| d.len() as u32 + 1);
+    DLS.with_borrow_mut(|d| d.push((id, dl.retain())));
+    crate::DOWNLOADS.with_borrow_mut(|d| d.push(crate::Download { id, name: "download".into(), ..Default::default() }));
+    crate::DIRTY.set(true);
+}
+
+fn download_ended(dl: &WKDownload, ok: bool) {
+    let Some(id) = DLS.with_borrow(|d| d.iter().find(|(_, x)| std::ptr::eq(&**x, dl)).map(|(i, _)| *i)) else { return };
+    crate::DOWNLOADS.with_borrow_mut(|all| if let Some(x) = all.iter_mut().find(|x| x.id == id) {
+        if ok { x.done = true; x.received = x.received.max(x.total); } else { x.canceled = true; }
+    });
+    crate::DIRTY.set(true);
+}
+
+// ---------- delegate ----------
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MaevWebHandler"]
+    struct Handler;
+
+    unsafe impl NSObjectProtocol for Handler {}
+
+    unsafe impl WKScriptMessageHandler for Handler {
+        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+        fn message(&self, _c: &WKUserContentController, msg: &WKScriptMessage) {
+            let Some(id) = (unsafe { msg.webView() }).and_then(|w| id_of(&w)) else { return };
+            let body = unsafe { msg.body() };
+            let Some(s) = body.downcast_ref::<NSString>().map(|s| s.to_string()) else { return };
+            match s.split_at_checked(1) {
+                Some(("a", on)) => { let on = on == "1"; if crate::PAGES.with_borrow(|p| p.get(&id).map(|p| p.audible)) != Some(on) { crate::page(id, |p| p.audible = on); } }
+                Some(("i", url)) => { let url = url.to_string(); crate::page(id, |p| p.icon = url); }
+                Some(("e", on)) => { let on = on == "1"; crate::page(id, |p| p.edited = on); }
+                _ => {}
+            }
+        }
+    }
+
+    unsafe impl WKUIDelegate for Handler {
+        /// Pages that open a window (target=_blank, window.open) get a tab instead; the agent's stay in its own tab.
+        #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
+        fn popup(&self, wv: &WKWebView, _c: &WKWebViewConfiguration, action: &WKNavigationAction, _f: &WKWindowFeatures) -> Option<Retained<WKWebView>> {
+            let req = unsafe { action.request() };
+            // Only web addresses: Maev's own loads skip WebKit's checks, so a page's window.open("file:///...")
+            // would otherwise open (and let the agent read) local files.
+            let web = req.URL().and_then(|u| u.scheme()).is_some_and(|s| { let s = s.to_string().to_lowercase(); s == "https" || s == "http" });
+            if !web {}
+            else if agent_tab().is_some_and(|a| std::ptr::eq(&*a.wv, wv)) { unsafe { wv.loadRequest(&req) }; }
+            else if let Some(u) = req.URL().and_then(|u| u.absoluteString()) {
+                crate::POPUPS.with_borrow_mut(|p| p.push(u.to_string()));
+                crate::DIRTY.set(true);
+            }
+            None
+        }
+
+        /// Camera and microphone: ask once per site and kind, for this run. The agent never gets them.
+        #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
+        fn media(&self, wv: &WKWebView, origin: &WKSecurityOrigin, _f: &WKFrameInfo, kind: WKMediaCaptureType, decide: &block2::DynBlock<dyn Fn(WKPermissionDecision)>) {
+            let host = unsafe { origin.host() }.to_string();
+            let what = match kind { WKMediaCaptureType::Camera => "your camera", WKMediaCaptureType::Microphone => "your microphone", _ => "your camera and microphone" };
+            let key = format!("{host} {}", kind.0);
+            let ok = !is_agent(wv) && match ALLOWED.with_borrow(|a| a.get(&key).copied()) {
+                Some(ok) => ok,
+                None => {
+                    let ok = ask(&format!("{host} wants to use {what}"), "You can change this by reloading the page.", "Allow", Some("Don't Allow"));
+                    ALLOWED.with_borrow_mut(|a| a.insert(key, ok));
+                    ok
+                }
+            };
+            decide.call((if ok { WKPermissionDecision::Grant } else { WKPermissionDecision::Deny },));
+        }
+
+        /// <input type=file>.
+        #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
+        fn files(&self, _wv: &WKWebView, params: &WKOpenPanelParameters, _f: &WKFrameInfo, done: &block2::DynBlock<dyn Fn(*mut NSArray<NSURL>)>) {
+            let panel = NSOpenPanel::openPanel(mtm());
+            panel.setCanChooseFiles(true);
+            unsafe {
+                panel.setAllowsMultipleSelection(params.allowsMultipleSelection());
+                panel.setCanChooseDirectories(params.allowsDirectories());
+            }
+            if panel.runModal() == NSModalResponseOK { done.call((Retained::as_ptr(&panel.URLs()) as *mut _,)); }
+            else { done.call((std::ptr::null_mut(),)); }
+        }
+
+        #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn alert(&self, wv: &WKWebView, msg: &NSString, f: &WKFrameInfo, done: &block2::DynBlock<dyn Fn()>) {
+            if !is_agent(wv) { ask(&host_of(f), &msg.to_string(), "OK", None); }
+            done.call(());
+        }
+
+        /// ponytail: the agent's confirm() dialogs are declined (safe default); answer them per task if agents get stuck.
+        #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn confirm(&self, wv: &WKWebView, msg: &NSString, f: &WKFrameInfo, done: &block2::DynBlock<dyn Fn(Bool)>) {
+            let ok = !is_agent(wv) && ask(&host_of(f), &msg.to_string(), "OK", Some("Cancel"));
+            done.call((Bool::new(ok),));
+        }
+    }
+
+    unsafe impl WKNavigationDelegate for Handler {
+        #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
+        fn decide_action(&self, wv: &WKWebView, action: &WKNavigationAction, decide: &block2::DynBlock<dyn Fn(WKNavigationActionPolicy)>) {
+            let download = unsafe { action.shouldPerformDownload() };
+            // A new page load in the main frame (not a jump within the page): the agent waits for it after a click.
+            let main = unsafe { action.targetFrame() }.is_some_and(|f| unsafe { f.isMainFrame() });
+            let doc = |u: Option<Retained<NSURL>>| u.and_then(|u| u.absoluteString()).map(|s| s.to_string().split('#').next().unwrap_or("").to_string());
+            let jump = doc(unsafe { action.request() }.URL()) == doc(unsafe { wv.URL() }) && unsafe { action.request() }.URL().is_some_and(|u| u.fragment().is_some());
+            if main && !download && !jump { if let Some(id) = id_of(wv) { LOADS.with_borrow_mut(|l| l.entry(id).or_default().2 += 1); } }
+            decide.call((if download { WKNavigationActionPolicy::Download } else { WKNavigationActionPolicy::Allow },));
+        }
+        /// Anything WebKit can't show is saved instead, like Safari.
+        #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
+        fn decide_response(&self, _wv: &WKWebView, r: &WKNavigationResponse, decide: &block2::DynBlock<dyn Fn(WKNavigationResponsePolicy)>) {
+            decide.call((if unsafe { r.canShowMIMEType() } { WKNavigationResponsePolicy::Allow } else { WKNavigationResponsePolicy::Download },));
+        }
+        #[unsafe(method(webView:navigationAction:didBecomeDownload:))]
+        fn action_download(&self, _wv: &WKWebView, _a: &WKNavigationAction, dl: &WKDownload) { download_started(dl, self) }
+        #[unsafe(method(webView:navigationResponse:didBecomeDownload:))]
+        fn response_download(&self, _wv: &WKWebView, _r: &WKNavigationResponse, dl: &WKDownload) { download_started(dl, self) }
+        #[unsafe(method(webView:didCommitNavigation:))]
+        fn commit(&self, wv: &WKWebView, _n: Option<&WKNavigation>) { committed(wv) }
+        #[unsafe(method(webView:didFinishNavigation:))]
+        fn finished(&self, wv: &WKWebView, _n: Option<&WKNavigation>) { loaded(wv, None) }
+        #[unsafe(method(webView:didFailNavigation:withError:))]
+        fn failed(&self, wv: &WKWebView, _n: Option<&WKNavigation>, e: &NSError) { loaded(wv, Some(e)) }
+        #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
+        fn failed_early(&self, wv: &WKWebView, _n: Option<&WKNavigation>, e: &NSError) { committed(wv); loaded(wv, Some(e)) }
+    }
+
+    unsafe impl WKDownloadDelegate for Handler {
+        /// Saves straight to the download folder (no dialog), like Chrome's default.
+        #[unsafe(method(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:))]
+        fn destination(&self, dl: &WKDownload, _r: &NSURLResponse, name: &NSString, done: &block2::DynBlock<dyn Fn(*mut NSURL)>) {
+            // The site picks the name: keep only its last part, so "/x" or "../x" can't land outside the download folder.
+            let name = std::path::Path::new(&name.to_string()).file_name().map(|n| n.to_string_lossy().trim_start_matches('.').to_string())
+                .filter(|n| !n.is_empty()).unwrap_or_else(|| "download".into());
+            let path = crate::unique_path(&crate::download_dir().join(&name));
+            let shown = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(name);
+            let p = path.to_string_lossy().into_owned();
+            if let Some(id) = DLS.with_borrow(|d| d.iter().find(|(_, x)| std::ptr::eq(&**x, dl)).map(|(i, _)| *i)) {
+                crate::DOWNLOADS.with_borrow_mut(|all| if let Some(x) = all.iter_mut().find(|x| x.id == id) { x.name = shown; x.path = p.clone(); });
+            }
+            let url = NSURL::fileURLWithPath(&ns(&p));
+            done.call((Retained::as_ptr(&url) as *mut NSURL,));
+        }
+        #[unsafe(method(downloadDidFinish:))]
+        fn finish(&self, dl: &WKDownload) { download_ended(dl, true) }
+        #[unsafe(method(download:didFailWithError:resumeData:))]
+        fn fail(&self, dl: &WKDownload, _e: &NSError, _r: Option<&NSData>) { download_ended(dl, false) }
+    }
+);
+
+thread_local! {
+    /// Camera/mic answers for this run, by "host kind".
+    static ALLOWED: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+}
+
+fn is_agent(wv: &WKWebView) -> bool { agent_tab().is_some_and(|a| std::ptr::eq(&*a.wv, wv)) }
+
+fn host_of(f: &WKFrameInfo) -> String { unsafe { f.securityOrigin().host() }.to_string() }
+
+/// A native dialog; true for the first button.
+fn ask(title: &str, info: &str, yes: &str, no: Option<&str>) -> bool {
+    let a = NSAlert::new(mtm());
+    a.setMessageText(&ns(title));
+    a.setInformativeText(&ns(info));
+    a.addButtonWithTitle(&ns(yes));
+    if let Some(no) = no { a.addButtonWithTitle(&ns(no)); }
+    a.runModal() == NSAlertFirstButtonReturn
+}
+
+impl Handler {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        unsafe { msg_send![super(this), init] }
+    }
+}

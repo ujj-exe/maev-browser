@@ -1,0 +1,7 @@
+{
+  "fill" : { "linear-gradient" : [ "srgb:0.06000,0.06000,0.07000,1.00000", "srgb:0.00000,0.00000,0.00000,1.00000" ] },
+  "groups" : [
+    { "layers" : [ { "image-name" : "sphere.png", "name" : "sphere" } ], "shadow" : { "kind" : "layer-color", "opacity" : 0.6 }, "translucency" : { "enabled" : false, "value" : 0.5 } }
+  ],
+  "supported-platforms" : { "squares" : [ "macOS" ] }
+}

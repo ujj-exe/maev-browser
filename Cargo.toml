@@ -1,0 +1,45 @@
+[package]
+name = "maev"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[[bin]]
+name = "maev"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+image = "0.25"
+ureq = "3"
+objc2-core-foundation = { version = "0.3", features = ["CFCGTypes"] }
+objc2 = "0.6"
+raw-window-handle = "0.6"
+serde_json = "1.0.157"
+adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling", "content-blocking"] }
+block2 = "0.6"
+security-framework = "3"
+objc2-local-authentication = "0.3"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-web-kit = { version = "0.3", features = ["objc2-app-kit", "block2"] }
+dispatch2 = "0.3"
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+hkdf = "0.12"
+sha2 = "0.10"
+zeroize = "1"
+ml-kem = { version = "0.2", features = ["deterministic"] }
+
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[[bin]]
+name = "bundle"
+path = "src/bin/bundle.rs"
