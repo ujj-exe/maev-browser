@@ -114,7 +114,8 @@ pub fn set_theme(window: &gpui_kit::Window, dark: bool) {
 }
 
 /// Places a web view in the content view. `y` is from the top; AppKit's origin is bottom-left.
-pub fn set_frame(view: *mut std::ffi::c_void, parent_h: f64, x: f64, y: f64, w: f64, h: f64, radius: f64) {
+/// `all`: round all four corners (a split-view page) instead of just the bottom two.
+pub fn set_frame(view: *mut std::ffi::c_void, parent_h: f64, x: f64, y: f64, w: f64, h: f64, radius: f64, all: bool) {
     if view.is_null() { return; }
     let view = view as *mut AnyObject;
     unsafe {
@@ -137,7 +138,7 @@ pub fn set_frame(view: *mut std::ffi::c_void, parent_h: f64, x: f64, y: f64, w: 
             // MinY corners (1|2) are the bottom unless the layer itself is drawn flipped (y down), then MaxY (4|8).
             // The page view's own layer decides, not its superview's.
             let down: Bool = msg_send![layer, contentsAreFlipped];
-            let bottom: u64 = if down.as_bool() { 4 | 8 } else { 1 | 2 };
+            let bottom: u64 = if all { 1 | 2 | 4 | 8 } else if down.as_bool() { 4 | 8 } else { 1 | 2 };
             let _: () = msg_send![layer, setMaskedCorners: bottom];
             // Clipping a page's layers costs an extra GPU pass on every scroll frame: only when there's a corner to round.
             let _: () = msg_send![layer, setMasksToBounds: Bool::new(radius > 0.)];

@@ -22,11 +22,17 @@ pub fn svg(c: u32) -> String {
     shades(c).iter().zip(BLUE).fold(SVG.to_string(), |s, (to, from)| s.replace(from, to))
 }
 
+/// gpui rasterises an SVG once at its own size, then scales the bitmap. Orbs are drawn at 18-26pt, so a
+/// 52px raster (26pt on Retina) stays sharp; the 100px default was squashed 2x and came out jagged.
+fn sized(svg: String, px: u32) -> Vec<u8> {
+    svg.replacen("<svg ", &format!("<svg width=\"{px}\" height=\"{px}\" "), 1).into_bytes()
+}
+
 thread_local! { static CACHE: RefCell<HashMap<u32, Arc<gpui_kit::Image>>> = RefCell::new(HashMap::new()); }
 
 /// The orb in any base colour (the start page uses a quiet grey).
 pub fn of(c: u32) -> Arc<gpui_kit::Image> {
-    CACHE.with_borrow_mut(|m| m.entry(c).or_insert_with(|| Arc::new(gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Svg, svg(c).into_bytes()))).clone())
+    CACHE.with_borrow_mut(|m| m.entry(c).or_insert_with(|| Arc::new(gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Svg, sized(svg(c), 52)))).clone())
 }
 
 /// The flat logo: one solid colour with the Z cut through, no shine or shadow (start page, new tabs).

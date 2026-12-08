@@ -39,6 +39,8 @@ fn main() -> std::io::Result<()> {
     let res = app.join("Contents/Resources");
     std::fs::create_dir_all(&res)?;
     for f in ["Assets.car", "Maev.icns"] { std::fs::copy(Path::new("assets/icon").join(f), res.join(f))?; }
+    // The commit it was built from, so the installed copy can tell when GitHub has a newer one (src/update.rs).
+    if let Ok(o) = std::process::Command::new("git").args(["rev-parse", "HEAD"]).output() { std::fs::write(res.join("commit"), o.stdout)?; }
     // Registers the bundle with Launch Services so it shows up as a browser right away.
     let _ = std::process::Command::new("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister").arg("-f").arg(app).status();
     println!("{}", app.display());

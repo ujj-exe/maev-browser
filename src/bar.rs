@@ -1,6 +1,7 @@
 //! The ⌃⌥ prompt bar: a floating bar that rises just above the bottom edge of the page (a small window attached to Maev's). What you type goes to Maev's ongoing conversation
 //! (so it remembers what happened before), with the page you're on; Maev's browser tools act on that tab.
-//! Shows only the latest answer, what Maev is doing, and any approval it needs.
+//! The latest answer floats above the bar for a few seconds (click it to keep it and read); the bar shows what Maev is
+//! doing and any approval it needs.
 
 use crate::{Maev, md_style, native, orb, runner::Step, ui};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -28,8 +29,15 @@ pub struct Bar {
     since: usize,
     /// ⌃⌥ held with nothing else: releasing it closes the bar (the app-wide monitor may miss it while the bar has focus).
     chord: bool,
+    /// The answer on show, when it finished, and whether you clicked it open to read (then it stays).
+    reply_seen: String,
+    reply_at: Option<Instant>,
+    pinned: bool,
     _subs: Vec<Subscription>,
 }
+
+/// An answer shows this long, then the bar goes back to just the prompt (unless you click it to read).
+const SHOW: f32 = 5.;
 
 impl Bar {
     pub fn new(maev: Entity<Maev>, parent: *mut std::ffi::c_void, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -42,7 +50,7 @@ impl Bar {
         });
         let obs = cx.observe(&maev, |_, _, cx| cx.notify());
         let since = maev.read(cx).tasks[0].state().steps.len();
-        Self { maev: maev.downgrade(), input, born: Instant::now(), leaving: None, measured: Rc::new(Cell::new(0.)), fit: H, since, chord: false, _subs: vec![sub, obs] }
+        Self { maev: maev.downgrade(), input, born: Instant::now(), leaving: None, measured: Rc::new(Cell::new(0.)), fit: H, since, chord: false, reply_seen: String::new(), reply_at: None, pinned: false, _subs: vec![sub, obs] }
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -88,7 +96,14 @@ impl Render for Bar {
                 return div();
             }
         }
-        if t < 1. || running || self.leaving.is_some() { window.request_animation_frame(); }
+        // A new answer resets the clock, which starts once it's complete.
+        if let Some(r) = reply.as_ref().filter(|r| **r != self.reply_seen) { self.reply_seen = r.clone(); self.reply_at = None; self.pinned = false; }
+        if reply.is_some() && !running && self.reply_at.is_none() { self.reply_at = Some(Instant::now()); }
+        let age = self.reply_at.map_or(0., |t| t.elapsed().as_secs_f32());
+        let shown = if self.pinned || running { 1. } else { ((SHOW - age) / 0.35).clamp(0., 1.) };
+        let reply = reply.filter(|_| shown > 0.);
+        let pinned = self.pinned;
+        if t < 1. || running || self.leaving.is_some() || (reply.is_some() && !pinned) { window.request_animation_frame(); }
         // Fit the window to the bar, bottom edge fixed (measured last frame).
         let want = self.measured.get() + PAD + GAP;
         if self.measured.get() > 0. && (want - self.fit).abs() > 0.5 {
@@ -107,6 +122,7 @@ impl Render for Bar {
         let t2 = task.clone();
 
         let rise = (1. - e) * 24.;
+        let card = || div().w_full().rounded(px(20.)).bg(ui::card()).border_1().border_color(ui::hairline()).shadow_lg().overflow_hidden();
         div().size_full().pt(px(PAD)).px(px(PAD)).pb(px(GAP)).flex().flex_col().justify_end().overflow_hidden()
             .on_key_down(cx.listener(|b, e: &KeyDownEvent, window, cx| { b.chord = false; if e.keystroke.key == "escape" { b.close(window, cx) } }))
             .on_modifiers_changed(cx.listener(|b, e: &ModifiersChangedEvent, window, cx| {
@@ -115,29 +131,37 @@ impl Render for Bar {
                 else if !(m.control || m.alt || m.shift || m.platform) && std::mem::take(&mut b.chord) { b.close(window, cx); }
                 else if m.shift || m.platform { b.chord = false; }
             }))
-            .child((div().relative().top(px(rise)).opacity(e).w_full().flex().flex_col().rounded(px(22.)).bg(ui::card())
-                    .border_1().border_color(ui::hairline()).shadow_lg().overflow_hidden().flex_none())
+            // The answer floats above the bar as its own card; the window fits both (measured here).
+            .child((div().relative().top(px(rise)).opacity(e).w_full().flex().flex_col().gap_2().flex_none())
                 .child(canvas(move |b, window, _| {
                     let h = f32::from(b.size.height);
                     if (measured.get() - h).abs() > 0.5 { measured.set(h); window.request_animation_frame(); }
                 }, |_, _, _, _| {}).absolute().top_0().left_0().size_full())
-                .child(div().flex().items_center().gap_3().pl_4().pr(px(8.)).h(px(56.))
-                    .child(if running { spin.size(px(22.)).into_any_element() } else { img(orb::image(0)).size(px(22.)).into_any_element() })
-                    .child(div().flex_1().min_w_0().text_base().child(Input::new(&self.input).appearance(false)))
-                    .when_some(doing, |d, l| d.child(div().max_w(px(220.)).truncate().text_sm().text_color(ui::muted()).child(l)))
-                    .child(div().id("bar-send").size(px(34.)).rounded_full().flex().items_center().justify_center()
-                        .bg(if running { ui::text() } else { ui::hover() })
-                        .child(icon(if running { "square" } else { "arrow-up" }, if running { ui::card() } else { ui::muted() }))
-                        .on_click(cx.listener(move |b, _, window, cx| if t2.state().running { t2.interrupt() } else { b.send(window, cx) }))))
-                .when_some(ask, |d, what| {
-                    let (a, b) = (task.clone(), task.clone());
-                    d.child(div().flex().items_center().gap_2().px_4().pb_3()
-                        .child(div().flex_1().min_w_0().text_sm().text_color(ui::text()).child(what))
-                        .child(btn("bar-deny", false).child("Deny").on_click(move |_, _, _| a.answer(false)))
-                        .child(btn("bar-allow", true).child("Allow").on_click(move |_, _, _| b.answer(true))))
-                })
-                .when_some(reply, |d, text| d.child(div().id("bar-reply").max_h(px(300.)).overflow_y_scroll().border_t_1().border_color(ui::hairline())
-                    .px_4().py_3().text_size(px(14.)).line_height(px(22.)).text_color(ui::text())
-                    .child(gpui_kit::component::text::TextView::markdown("bar-md", text).style(md_style())))))
+                // A glance: three lines, gone after a few seconds. Click to read it all; click again to put it away.
+                .when_some(reply, |d, text| d.child(card().id("bar-reply").opacity(shown).cursor_pointer()
+                    .px_5().py_3().text_size(px(14.)).line_height(px(22.)).text_color(ui::text())
+                    .map(|c| if pinned { c.max_h(px(340.)).overflow_y_scroll() } else { c.max_h(px(22. * 3. + 24.)) })
+                    .child(gpui_kit::component::text::TextView::markdown("bar-md", text).style(md_style()))
+                    .on_click(cx.listener(|b, _, _, cx| {
+                        if b.pinned { b.pinned = false; b.reply_at = Instant::now().checked_sub(std::time::Duration::from_secs(60)); }
+                        else { b.pinned = true; }
+                        cx.notify();
+                    }))))
+                .child(card().flex().flex_col()
+                    .child(div().flex().items_center().gap_3().pl_4().pr(px(8.)).h(px(56.))
+                        .child(if running { spin.size(px(22.)).into_any_element() } else { img(orb::image(0)).size(px(22.)).into_any_element() })
+                        .child(div().flex_1().min_w_0().text_base().child(Input::new(&self.input).appearance(false)))
+                        .when_some(doing, |d, l| d.child(div().max_w(px(220.)).truncate().text_sm().text_color(ui::muted()).child(l)))
+                        .child(div().id("bar-send").size(px(34.)).rounded_full().flex().items_center().justify_center()
+                            .bg(if running { ui::text() } else { ui::hover() })
+                            .child(icon(if running { "square" } else { "arrow-up" }, if running { ui::card() } else { ui::muted() }))
+                            .on_click(cx.listener(move |b, _, window, cx| if t2.state().running { t2.interrupt() } else { b.send(window, cx) }))))
+                    .when_some(ask, |d, what| {
+                        let (a, b) = (task.clone(), task.clone());
+                        d.child(div().flex().items_center().gap_2().px_4().pb_3()
+                            .child(div().flex_1().min_w_0().text_sm().text_color(ui::text()).child(what))
+                            .child(btn("bar-deny", false).child("Deny").on_click(move |_, _, _| a.answer(false)))
+                            .child(btn("bar-allow", true).child("Allow").on_click(move |_, _, _| b.answer(true))))
+                    })))
     }
 }

@@ -27,6 +27,10 @@ impl Motion {
         if t.at.elapsed().as_secs_f32() < t.dur { self.moving.set(true); }
         now(t)
     }
+    /// Puts `key` at `v` at once, with no glide.
+    pub fn jump(&self, key: &'static str, i: usize, v: f32) {
+        self.tw.borrow_mut().insert((key, i), Tween { from: v, to: v, at: Instant::now(), dur: 0. });
+    }
     /// Plays `key` from 0 to 1 again (a page coming in).
     pub fn kick(&self, key: &'static str) {
         self.tw.borrow_mut().insert((key, 0), Tween { from: 0., to: 1., at: Instant::now(), dur: PAGE });

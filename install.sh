@@ -16,5 +16,7 @@ cargo build --release --bin maev --bin bundle
 rm -rf /Applications/Maev.app
 cp -R target/bundle/maev.app /Applications/Maev.app
 rm -rf "$dir"
+# Maev's updater runs this too and restarts into the new build itself.
+[ -n "$MAEV_UPDATE" ] && exit 0
 echo "Maev is installed. Opening it..."
 open /Applications/Maev.app

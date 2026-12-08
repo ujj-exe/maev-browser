@@ -21,12 +21,15 @@ const AGENT_W: f64 = 1440.;
 const AGENT_H: f64 = 900.;
 
 /// Reports media start/stop and typing into the page (both keep a tab awake), and counts key-ups (so the agent knows its keys landed).
+/// Runs in the page's own world, before its scripts, so sites see no WebAuthn support.
+const NO_PASSKEYS_JS: &str = "delete window.PublicKeyCredential; if (navigator.credentials) { navigator.credentials.create = navigator.credentials.get = () => Promise.reject(new DOMException('Passkeys are not available', 'NotAllowedError')); }";
 const WATCH_JS: &str = "window.__maevKeys = 0; addEventListener('keyup', () => window.__maevKeys++, true);
 const m = window.webkit.messageHandlers.maev, r = () => m.postMessage('a' + ([...document.querySelectorAll('video,audio')].some(v => !v.paused && !v.muted) ? 1 : 0));
 for (const e of ['play', 'pause', 'ended', 'volumechange']) document.addEventListener(e, r, true);
 m.postMessage('a0');
 if (window === top) m.postMessage('e0');
-addEventListener('input', e => { if (e.isTrusted) m.postMessage('e1'); }, { capture: true, once: true });";
+addEventListener('input', e => { if (e.isTrusted) m.postMessage('e1'); }, { capture: true, once: true });
+addEventListener('mousedown', () => m.postMessage('f'), true);";
 /// Reports the page's favicon, preferring PNG/SVG over .ico (gpui can't decode most .ico files).
 const ICON_JS: &str = "const l = [...document.querySelectorAll('link[rel~=icon]')].map(l => l.href);
 window.webkit.messageHandlers.maev.postMessage('i' + (l.find(u => !/\\.ico(\\?|$)/.test(u)) || l[0] || location.origin + '/favicon.ico'));";
@@ -69,7 +72,10 @@ impl Tab {
     /// The NSView, for placing it in the window.
     pub fn view(&self) -> *mut std::ffi::c_void { Retained::as_ptr(&self.wv) as *mut _ }
     pub fn load_url(&self, url: &str) {
-        if let Some(u) = NSURL::URLWithString(&ns(url)) { unsafe { self.wv.loadRequest(&NSURLRequest::requestWithURL(&u)) }; }
+        let Some(u) = NSURL::URLWithString(&ns(url)) else { return };
+        // A local file the user opened: the page may read that file only, nothing else on disk.
+        if u.isFileURL() { unsafe { self.wv.loadFileURL_allowingReadAccessToURL(&u, &u) }; return; }
+        unsafe { self.wv.loadRequest(&NSURLRequest::requestWithURL(&u)) };
     }
     pub fn reload(&self) { unsafe { self.wv.reload() }; }
     pub fn stop_load(&self) { unsafe { self.wv.stopLoading() } }
@@ -106,6 +112,12 @@ impl Tab {
 }
 
 /// A new page in `parent` (gpui's content view), loading `url`. Placed by the caller.
+/// A local path as a file:// address, or None if it doesn't exist.
+pub fn file_url(p: &std::path::Path) -> Option<String> {
+    if !p.exists() { return None; }
+    NSURL::fileURLWithPath(&ns(&p.to_string_lossy())).absoluteString().map(|s| s.to_string())
+}
+
 pub fn new_tab(url: &str, parent: *mut std::ffi::c_void) -> Tab {
     let t = make(false);
     if let Some(p) = unsafe { (parent as *mut NSView).as_ref() } { p.addSubview(&t.wv); }
@@ -146,6 +158,10 @@ pub fn start(shield_on: bool) {
         let ucc = WKUserContentController::new(mtm);
         ucc.addScriptMessageHandler_contentWorld_name(ProtocolObject::from_ref(&*h), &world, &ns("maev"));
         ucc.addUserScript(&script(WATCH_JS, false, false));
+        // ponytail: no passkeys until Maev has Apple's browser passkey entitlement; hiding WebAuthn makes sites
+        // offer password/code instead of failing. Remove once the entitlement is in.
+        ucc.addUserScript(&WKUserScript::initWithSource_injectionTime_forMainFrameOnly(WKUserScript::alloc(mtm),
+            &ns(NO_PASSKEYS_JS), WKUserScriptInjectionTime::AtDocumentStart, false));
         ucc.addUserScript(&script(ICON_JS, true, true));
         if agent { ucc.addUserScript(&script(crate::page::HELPER, true, true)); }
         c.setUserContentController(&ucc);
@@ -404,6 +420,7 @@ define_class!(
                 Some(("a", on)) => { let on = on == "1"; if crate::PAGES.with_borrow(|p| p.get(&id).map(|p| p.audible)) != Some(on) { crate::page(id, |p| p.audible = on); } }
                 Some(("i", url)) => { let url = url.to_string(); crate::page(id, |p| p.icon = url); }
                 Some(("e", on)) => { let on = on == "1"; crate::page(id, |p| p.edited = on); }
+                Some(("f", _)) => crate::clicked(id),
                 _ => {}
             }
         }

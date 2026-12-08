@@ -7,6 +7,9 @@ mod engine;
 mod mcp;
 mod import;
 mod motion;
+mod split;
+mod update;
+use split::{grid, grid_score};
 mod native;
 mod orb;
 mod page;
@@ -88,7 +91,14 @@ thread_local! {
     static WIN_R0: Cell<f32> = const { Cell::new(16.) }; // ...and out of it
     static FULL: Cell<bool> = const { Cell::new(false) };
     static SIDE: Cell<f32> = const { Cell::new(SIDEBAR) }; // page x: animates between SIDEBAR and INSET
+    /// The tab whose page was last clicked (by tab id), for split view.
+    static CLICKED: Cell<Option<i32>> = const { Cell::new(None) };
 }
+
+/// A page was clicked (called by web.rs).
+pub fn clicked(id: i32) { CLICKED.set(Some(id)); DIRTY.set(true); }
+
+
 
 // ---------- gpui view ----------
 
@@ -216,6 +226,14 @@ struct Maev {
     /// The app's one motion system, and which page is showing (a change plays the page entrance).
     motion: motion::Motion,
     page_key: String,
+    /// Files dropped into the chat, sent with the next message.
+    files: Vec<std::path::PathBuf>,
+    /// Split view: the tabs shown side by side, left to right (empty: just the open tab). Always holds `active`.
+    split: Vec<usize>,
+    /// While a tab is dragged over the page: the column it would land in.
+    split_hint: Option<usize>,
+    /// Last update::STATE drawn.
+    update_seen: u8,
     /// Seconds since the last frame (from the animation clock).
     dt: f32,
     /// Characters of each streamed text step shown so far, so text glides in rather than jumping.
@@ -410,7 +428,7 @@ impl Maev {
                 let Some(i) = v.task_here().or(v.panel.then_some(0)) else { return };
                 let t = v.tasks[i].clone();
                 if text.is_empty() || t.state().running { return; }
-                t.send_with(&text, &v.page_context(i));
+                t.send_files(&text, &v.page_context(i), &std::mem::take(&mut v.files));
                 r.update(cx, |r, cx| r.set_value("", window, cx));
             }
             _ => {}
@@ -430,7 +448,7 @@ impl Maev {
             toggle: blocks::Toggle::new(pref("ask_first").trim() != "0"), roll_timer: Default::default(), roll_ctx: Default::default(), ctx_shown: 0.,
             player: Default::default(), shots: HashMap::new(), task_site: HashMap::new(), last_shot: None, prev: HashMap::new(), last_sec: 0, creating: false, del_ask: None, last_chat: 0, menu: 0, menu_shut: None, dl_open: false, hist_page: 0, pins: serde_json::from_str(&pref("pins")).unwrap_or_default(), top: ((usize::MAX, (0, 0)), vec![]), vault_state: 0, vault_items: vec![], vault_msg: None, vault_made: false, is_default: Default::default(), vin,
             model: MODELS.iter().position(|m| m.1 == pref("model").trim()).unwrap_or(1),
-            effort: EFFORTS.iter().position(|e| e.1 == pref("effort").trim()).unwrap_or(2), motion: Default::default(), page_key: String::new(),
+            effort: EFFORTS.iter().position(|e| e.1 == pref("effort").trim()).unwrap_or(2), motion: Default::default(), page_key: String::new(), files: vec![], split: vec![], split_hint: None, update_seen: 0,
             dt: 0., reveal: HashMap::new(), born: HashMap::new(), opened: HashMap::new() };
         runner::set_pick(MODELS[this.model].1, EFFORTS[this.effort].1);
         if std::env::var_os("MAEV_AGENT_TEST").is_some() { runner::test_server(); }
@@ -512,6 +530,7 @@ impl Maev {
 
     fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         if i >= self.tabs.len() { return; }
+        if !self.split.contains(&i) { self.split.clear(); } // opening a tab outside the split ends it
         let now = now_secs();
         if let Some(u) = self.used.get_mut(self.active) { *u = now; } // the tab you leave was in use until now
         self.used[i] = now;
@@ -594,9 +613,92 @@ impl Maev {
             PAGES.with_borrow_mut(|p| p.remove(&b.identifier()));
             b.close();
         }
+        self.split.retain(|&k| k != i);
+        for k in &mut self.split { if *k > i { *k -= 1; } }
+        if self.split.len() < 2 { self.split.clear(); }
         if self.tabs.is_empty() { self.tabs.push(None); self.tab_task.push(None); self.asleep.push(None); self.used.push(now_secs()); }
         if self.active > i || self.active >= self.tabs.len() { self.active = self.active.saturating_sub(1); }
         self.activate(self.active, window, cx);
+    }
+
+    /// Moves tab `from` to `to`, keeping every per-tab list and the open tab in step.
+    fn move_tab(&mut self, from: usize, to: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let n = self.tabs.len();
+        if from == to || from >= n || to >= n { return; }
+        fn mv<T>(v: &mut Vec<T>, from: usize, to: usize) { let x = v.remove(from); v.insert(to, x); }
+        mv(&mut self.tabs, from, to);
+        mv(&mut self.tab_task, from, to);
+        mv(&mut self.asleep, from, to);
+        mv(&mut self.used, from, to);
+        let remap = |a: usize| if a == from { to } else if from < a && a <= to { a - 1 } else if to <= a && a < from { a + 1 } else { a };
+        self.active = remap(self.active);
+        for k in &mut self.split { *k = remap(*k); }
+        DIRTY.set(true); // re-save the session in the new order
+        self.sync_size(window);
+        cx.notify();
+    }
+
+    /// The page columns left to right: tab indices, with None where a dragged tab would land.
+    fn columns(&self) -> Vec<Option<usize>> {
+        let mut c: Vec<Option<usize>> = if self.split.len() > 1 { self.split.iter().map(|&i| Some(i)).collect() } else { vec![Some(self.active)] };
+        if let Some(at) = self.split_hint { c.insert(at.min(c.len()), None); }
+        c
+    }
+
+    /// Where tab `j`, dragged to (x, y) over a w×h page area, would land: before or after the page under the pointer.
+    fn split_slot(&self, j: usize, x: f32, y: f32, w: f32, h: f32) -> Option<usize> {
+        let base = if self.split.len() > 1 { self.split.clone() } else { vec![self.active] };
+        let n = base.iter().filter(|&&i| i != j).count();
+        // Room check: past this, pages get too small to work in.
+        if n == 0 || self.tabs.get(self.active).is_none_or(|t| t.is_none()) || grid_score(n + 1, w, h) < 300. { return None; }
+        let cells = grid(n, w, h);
+        let near = |c: &(f32, f32, f32, f32)| (x - (c.0 + c.2 / 2.)).abs() / c.2 + (y - (c.1 + c.3 / 2.)).abs() / c.3;
+        let k = (0..n).min_by(|&a, &b| near(&cells[a]).total_cmp(&near(&cells[b])))?;
+        Some(k + (x > cells[k].0 + cells[k].2 / 2.) as usize)
+    }
+
+    /// A tab dropped on the page: it joins the split view at the hinted column (or moves there if it's already in).
+    fn split_drop(&mut self, j: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = self.split_hint.take() else { return };
+        if j >= self.tabs.len() { return; }
+        // A sleeping tab wakes up; a start-page tab has no page to show.
+        if self.tabs[j].is_none() {
+            let Some(p) = self.asleep[j].take() else { self.sync_size(window); return cx.notify() };
+            self.tabs[j] = Some(web::new_tab(&p.url, native::content_view(window)));
+        }
+        let mut s = if self.split.len() > 1 { self.split.clone() } else { vec![self.active] };
+        s.retain(|&i| i != j);
+        s.insert(at.min(s.len()), j);
+        self.split = s;
+        self.activate(j, window, cx);
+    }
+
+    /// Dropped files: attached to the next message in an agent chat or on the start page's Ask, otherwise opened as tabs.
+    fn drop_files(&mut self, paths: &[std::path::PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        if self.task_here().is_some() || (self.home() && self.ask) {
+            for p in paths { if !self.files.contains(p) { self.files.push(p.clone()); } }
+            return cx.notify();
+        }
+        for (n, p) in paths.iter().enumerate() {
+            let Some(url) = web::file_url(p) else { continue };
+            if n > 0 || !self.home() { self.new_tab(window, cx); }
+            self.open_url(&url, window, cx);
+        }
+    }
+
+    /// Chips for the files waiting to go with the next message; × takes one off.
+    fn attached(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.files.is_empty() { return None; }
+        Some(div().w_full().max_w(px(760.)).flex().flex_wrap().gap_2().px_2().children(self.files.iter().enumerate().map(|(n, f)| {
+            let name = f.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            div().id(("file", n)).flex().items_center().gap_1p5().pl_3().pr_1().h(px(28.)).rounded(px(8.)).bg(ui::card()).border_1().border_color(ui::hairline())
+                .text_sm().text_color(ui::text())
+                .child(gpui_kit::component::Icon::empty().path("icons/file.svg").size_3p5().text_color(ui::muted()))
+                .child(div().max_w(px(220.)).truncate().child(name))
+                .child(div().id(("unfile", n)).size(px(20.)).rounded(px(5.)).flex().items_center().justify_center().cursor_pointer().hover(|d| d.bg(ui::hover()))
+                    .child(gpui_kit::component::Icon::empty().path("icons/x.svg").size_3().text_color(ui::muted()))
+                    .on_click(cx.listener(move |v, _, _, cx| { if n < v.files.len() { v.files.remove(n); } cx.notify(); })))
+        })))
     }
 
     fn shortcut(&mut self, sc: Shortcut, window: &mut Window, cx: &mut Context<Self>) {
@@ -670,8 +772,17 @@ impl Maev {
         if runner::DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed) || tick { self.watch_tasks(cx); cx.notify(); }
         for b in self.tabs.iter().flatten().chain(web::agent_tab().as_ref()) { b.poll(); }
         web::poll_downloads();
+        let u = update::STATE.load(std::sync::atomic::Ordering::Relaxed);
+        if u != self.update_seen { self.update_seen = u; cx.notify(); }
         // Pages paint themselves, so redraw the chrome only when their state changed.
+        // A drag that ended anywhere but the page leaves no drop hint behind.
+        if self.split_hint.is_some() && !cx.has_active_drag() { self.split_hint = None; self.sync_size(window); cx.notify(); }
         if DIRTY.take() {
+            // A click in a split column makes that page the open one (address bar, back, reload act on it).
+            if let Some(id) = CLICKED.take() {
+                let hit = self.split.iter().copied().find(|&j| self.tabs[j].as_ref().is_some_and(|b| b.identifier() == id));
+                if let Some(j) = hit.filter(|&j| j != self.active) { self.activate(j, window, cx); }
+            }
             for url in POPUPS.take() { self.new_tab(window, cx); self.open_url(&url, window, cx); }
             for sc in SHORTCUTS.take() { self.shortcut(sc, window, cx); }
             // Keep the address bar in step with the page, unless the user is typing in it.
@@ -738,24 +849,41 @@ impl Maev {
     fn top(&self) -> f32 { TOOLBAR + if self.top_tabs { STRIP - INSET } else { 0. } }
 
     fn sync_size(&self, window: &Window) {
+        thread_local! { static SHOWN: RefCell<std::collections::HashSet<usize>> = RefCell::new(Default::default()); }
         let vs = window.viewport_size();
         // With tabs on top the page runs to the window's right and bottom edges, so it takes the window's corner.
         // With tabs on top the page runs into the window's own corners, which macOS rounds already: no mask.
         let (gap, r) = if self.top_tabs { (0., 0.) } else { (INSET, CARD_R.get() - 1.) };
         let w = (f32::from(vs.width) - SIDE.get() - gap) as i32;
         let h = (f32::from(vs.height) - self.top() - gap) as i32;
-        let place = |view| native::set_frame(view, f32::from(vs.height) as f64, SIDE.get() as f64, self.top() as f64, w as f64, h as f64, r as f64);
-        // Only the active tab's page is visible.
+        let place = |view, x: f32, y: f32, w: f32, hh: f32, rr: f32, all: bool| native::set_frame(view, f32::from(vs.height) as f64,
+            (SIDE.get() + x) as f64, (self.top() + y) as f64, w as f64, hh as f64, rr as f64, all);
+        // The open tab's page fills the area; in split view the tabs share it as a grid (see `grid`).
+        let cols = self.columns();
+        let cells = grid(cols.len(), w as f32, h as f32);
+        let split = cols.len() > 1;
+        let covered = self.settings.is_some() || self.task_here().is_some();
         for (i, b) in self.tabs.iter().enumerate() {
             let Some(b) = b else { continue };
-            native::set_hidden(b.view(), i != self.active || self.settings.is_some() || self.task_here().is_some());
-            if i == self.active { place(b.view()); }
+            let k = cols.iter().position(|c| *c == Some(i)).filter(|_| !covered);
+            native::set_hidden(b.view(), k.is_none());
+            let id = b.identifier() as usize;
+            let Some(k) = k else { SHOWN.with_borrow_mut(|s| s.remove(&id)); continue };
+            let (x, y, cw, ch) = cells[k];
+            // A page just coming into view lands in place (fading in from a blur); one already showing glides there.
+            if SHOWN.with_borrow_mut(|s| s.insert(id)) {
+                for (key, v) in [("px", x), ("py", y), ("pw", cw), ("ph", ch)] { self.motion.jump(key, id, v); }
+                if split { native::reveal(b.view(), motion::PAGE as f64); }
+            }
+            let m = |key, v| self.motion.to(key, id, v, motion::SLIDE);
+            let (x, y, cw, ch) = (m("px", x), m("py", y), m("pw", cw), m("ph", ch));
+            if split { place(b.view(), x, y, cw, ch, 10., true) } else { place(b.view(), x, y, cw, ch, r, false) }
         }
         // The agent's tab comes into the window while you look at it, and otherwise waits in its own
         // invisible window, where it keeps running at full speed.
         let agent_here = self.agent_tab().is_some() && self.settings.is_none() && self.chat.is_none();
         web::place_agent(agent_here.then(|| native::content_view(window)));
-        if let Some(a) = web::agent_tab().filter(|_| agent_here) { place(a.view()); }
+        if let Some(a) = web::agent_tab().filter(|_| agent_here) { place(a.view(), 0., 0., w as f32, h as f32, r, false); }
         VIEW.set((w, h, window.scale_factor()));
     }
 }
@@ -1042,6 +1170,7 @@ impl gpui_kit::Render for Maev {
             let loading = b.is_some() && self.info(b.as_ref()).loading;
             spinning |= running || loading;
             let top = self.top_tabs;
+            let drag_title: SharedString = title.clone().into();
             let r = if top { div().id(("tab", i)).group("tab").relative().flex().items_center().gap_2().pl_3().pr_1p5().text_sm().min_w_0()
                     .child(ui::tab_slot(i)) }
                 else { row().id(("tab", i)).group("tab") };
@@ -1055,12 +1184,16 @@ impl gpui_kit::Render for Maev {
                     (false, Some(f)) => img(f).size_4().into_any_element(),
                     (false, None) => icon("globe", ui::muted()).into_any_element(),
                 })
-                .child(div().flex_1().truncate().child(title))
+                .child(div().flex_1().truncate().child(title.clone()))
                 .child(div().id(("close", i)).size(px(20.)).rounded(px(5.)).flex().items_center().justify_center()
                     .invisible().group_hover("tab", |d| d.visible()).hover(|d| d.bg(ui::press()))
                     .child(Icon::empty().path("icons/x.svg").size_3p5().text_color(ui::muted()))
                     .on_click(cx.listener(move |v, _, window, cx| { cx.stop_propagation(); v.close_tab(i, window, cx); })))
-                .on_click(cx.listener(move |v, _, window, cx| v.activate(i, window, cx)));
+                .on_click(cx.listener(move |v, _, window, cx| v.activate(i, window, cx)))
+                // Drag a tab onto another to move it there.
+                .on_drag(TabDrag(i, drag_title), |d, _, _, cx| cx.new(|_| d.clone()))
+                .drag_over::<TabDrag>(|s, _, _, _| s.bg(ui::hover_strong()))
+                .on_drop(cx.listener(move |v, d: &TabDrag, window, cx| v.move_tab(d.0, i, window, cx)));
             match (top, active) {
                 // On top, the open tab is part of the page card below it, as in Chrome and Safari.
                 (true, true) => r.h(px(34.)).text_color(ui::text()),
@@ -1191,6 +1324,27 @@ impl gpui_kit::Render for Maev {
                     .on_click(cx.listener(|v, _, _, cx| v.toggle_pin(cx))))
             })
             .when_some(self.downloads_button(cx), |d, b| d.child(b))
+            .when(self.split.len() > 1, |d| d.child(div().id("unsplit").size(px(30.)).rounded(px(8.)).flex().items_center().justify_center().cursor_pointer()
+                .hover(|d| d.bg(ui::hover_strong())).bg(ui::hover())
+                .child(icon(if self.split.len() > 2 { "columns-3" } else { "columns-2" }, rgb(ui::BLUE)))
+                .on_click(cx.listener(|v, _, window, cx| { v.split.clear(); v.sync_size(window); cx.notify(); }))))
+            // A newer Maev is on GitHub: click to rebuild in the background, then again to restart into it.
+            .when(self.update_seen != update::NONE, |d| {
+                let (label, glyph) = match self.update_seen {
+                    update::AVAILABLE => ("Update", "circle-arrow-down"),
+                    update::INSTALLING => ("Updating…", "refresh-cw"),
+                    update::READY => ("Restart", "rotate-cw"),
+                    _ => ("Update failed, retry", "circle-arrow-down"),
+                };
+                d.child(div().id("update").h(px(30.)).px_2().gap_1().rounded(px(8.)).flex().items_center().text_sm().cursor_pointer()
+                    .text_color(rgb(ui::BLUE)).hover(|d| d.bg(ui::hover_strong()))
+                    .child(icon(glyph, rgb(ui::BLUE))).child(label)
+                    .on_click(cx.listener(|v, _, _, cx| match v.update_seen {
+                        update::READY => { update::restart(); cx.quit(); }
+                        update::INSTALLING => {}
+                        _ => update::install(),
+                    })))
+            })
             .child(div().id("vault").size(px(30.)).rounded(px(8.)).flex().items_center().justify_center().cursor_pointer()
                 .hover(|d| d.bg(ui::hover_strong())).when(self.settings == Some(VAULT), |d| d.bg(ui::hover()))
                 .child(icon("key-round", if self.settings == Some(VAULT) { rgb(ui::BLUE) } else { ui::muted() }))
@@ -1244,7 +1398,26 @@ impl gpui_kit::Render for Maev {
             } else { None };
 
         // The web page itself is a native view placed over this spot (sync_size).
-        let page = div().id("page").track_focus(&self.focus).w(px(w as f32)).h(px(h as f32));
+        let page = div().id("page").track_focus(&self.focus).w(px(w as f32)).h(px(h as f32)).relative()
+            // Drag a tab over the page to open it beside the others: the pages make room where it would land.
+            .on_drag_move::<TabDrag>(cx.listener(|v, e: &DragMoveEvent<TabDrag>, window, cx| {
+                let j = e.drag(cx).0;
+                let (p, b) = (e.event.position - e.bounds.origin, e.bounds.size);
+                let at = e.bounds.contains(&e.event.position)
+                    .then(|| v.split_slot(j, f32::from(p.x), f32::from(p.y), f32::from(b.width), f32::from(b.height))).flatten();
+                if at != v.split_hint { v.split_hint = at; v.sync_size(window); cx.notify(); }
+            }))
+            .on_drop(cx.listener(|v, d: &TabDrag, window, cx| v.split_drop(d.0, window, cx)));
+        let cols = self.columns();
+        let page = match cols.iter().position(|c| c.is_none()) {
+            Some(k) => {
+                let (x, y, cw, ch) = grid(cols.len(), w as f32, h as f32)[k];
+                page.child(div().absolute().left(px(x)).top(px(y)).w(px(cw)).h(px(ch)).rounded(px(10.))
+                    .border_2().border_color(rgb(ui::BLUE)).bg(ui::hover()).flex().items_center().justify_center()
+                    .text_sm().text_color(ui::muted()).child("Drop to open here"))
+            }
+            None => page,
+        };
 
         // Page entrance: a new page fades and rises in; a web page also comes in from a blur.
         let key = format!("{:?}|{:?}|{:?}|{}|{}", self.settings, self.chat, self.agent_tab(), self.active, home);
@@ -1269,6 +1442,8 @@ impl gpui_kit::Render for Maev {
             }))
             .bg(ui::wash())
             .relative()
+            // Files dropped on Maev (not on a page, which takes its own drops): into the chat, or opened as tabs.
+            .on_drop(cx.listener(|v, p: &ExternalPaths, window, cx| v.drop_files(p.paths(), window, cx)))
             .child(div().w(px(side)).h_full().flex_none().overflow_hidden().opacity(1. - p).child(sidebar))
             .child(div().flex_1().min_w_0().h_full().relative().flex().flex_col().child(
                 ui::bevel(div().flex().flex_col().flex_1().mt(px(if self.top_tabs { STRIP } else { INSET })).mr(px(INSET)).mb(px(INSET)).rounded(px(CARD_R.get())).bg(ui::surface()).overflow_hidden())
@@ -1294,7 +1469,7 @@ impl gpui_kit::Render for Maev {
                     v.anim = Some((Instant::now(), SIDE.get(), to));
                     cx.notify();
                 }))));
-        if self.motion.moving() { window.request_animation_frame(); }
+        if self.motion.moving() { window.request_animation_frame(); self.sync_size(window); }
         if let Some(start) = *PERF {
             thread_local! { static FIRST: Cell<bool> = const { Cell::new(true) }; }
             if FIRST.replace(false) { eprintln!("perf: first frame built {:?} after launch", start.elapsed()); }
@@ -1549,7 +1724,7 @@ impl Maev {
     fn start_task(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         // New agent: the text is its job, and its first message. Otherwise the text goes to Maev.
         let i = if std::mem::take(&mut self.creating) { self.tasks.push(runner::create(text, self.ask_first)); self.tasks.len() - 1 } else { 0 };
-        self.tasks[i].clone().send(text);
+        self.tasks[i].clone().send_files(text, "", &std::mem::take(&mut self.files));
         self.open_task(i, window, cx);
         self.live = 0;
         self.input.update(cx, |i, cx| i.set_value("", window, cx));
@@ -2122,7 +2297,8 @@ impl Maev {
                     linear_gradient(180., linear_color_stop(Hsla { a: 0., ..c }, 0.), linear_color_stop(c, 1.))
                 }))
                 .child(div().absolute().top(px(top)).right(px(right)).when_some(live, |d, l| d.child(l)).when_some(reopen, |d, r| d.child(r))))
-            .child(div().flex_none().px_10().pb_4().pt_2().flex().justify_center()
+            .child(div().flex_none().px_10().pb_4().pt_2().flex().flex_col().items_center().gap_2()
+                .when_some(self.attached(cx), |d, c| d.child(c))
                 .child(ui::bevel(div().w_full().max_w(px(760.)).h(px(52.)).rounded_full().bg(ui::card()).flex().items_center().gap_3().pl_5().pr(px(8.)))
                     .child(div().flex_1().text_sm().child(Input::new(&self.reply).appearance(false)))
                     .when_some(meter, |d, m| d.child(m))
@@ -2134,7 +2310,7 @@ impl Maev {
                             let t = v.tasks[i].clone();
                             if t.state().running { t.interrupt(); return; }
                             let text = v.reply.read(cx).value().trim().to_string();
-                            if !text.is_empty() { t.send_with(&text, &v.page_context(i)); v.reply.update(cx, |r, cx| r.set_value("", window, cx)); }
+                            if !text.is_empty() { t.send_files(&text, &v.page_context(i), &std::mem::take(&mut v.files)); v.reply.update(cx, |r, cx| r.set_value("", window, cx)); }
                         })))))
     }
 
@@ -2152,6 +2328,7 @@ impl Maev {
                 .child(icon("plus", rgb(ui::BLUE))).child(div().flex_1().child("New agent: describe the job it should do. The first line becomes its name."))
                 .child(div().id("cancel-agent").cursor_pointer().hover(|d| d.text_color(ui::text())).child("Cancel")
                     .on_click(cx.listener(|v, _, _, cx| { v.creating = false; cx.notify(); })))))
+            .when(self.ask, |d| d.when_some(self.attached(cx), |d, c| d.child(div().w_full().max_w(px(760.)).mb_3().child(c))))
             .child(ui::bevel(div().w_full().max_w(px(760.)).h(px(60.)).rounded_full().bg(ui::card()).flex().items_center().pl_6().pr(px(6.)))
                 .child(div().flex_1().text_base().child(Input::new(&self.input).appearance(false)))
                 .child(div().relative().flex().items_center().p(px(3.)).rounded_full().bg(ui::hover())
@@ -2334,10 +2511,14 @@ fn main() {
         shield::ON.store(pref("shield").trim() != "0", std::sync::atomic::Ordering::Relaxed);
         web::start(pref("shield").trim() != "0");
         web::watch_keys();
+        update::watch();
         let opts = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(1440.), px(900.)), cx)),
             titlebar: Some(TitlebarOptions { appears_transparent: true, traffic_light_position: Some(point(px(16.), px(24.))), ..Default::default() }),
             window_background: WindowBackgroundAppearance::Transparent,
+            // The tab strip lives in the titlebar; a native-movable window would move when a tab is dragged.
+            // Empty strip space still moves it via start_window_move.
+            is_movable: false,
             ..Default::default()
         };
         cx.open_window(opts, |window, cx| cx.new(|cx| Maev::new(window, cx, url.clone()))).unwrap();
@@ -2347,4 +2528,15 @@ fn main() {
         });
         cx.activate(true);
     });
+}
+
+/// A tab being dragged to a new place: its index, and its title drawn as a small pill under the pointer.
+#[derive(Clone)]
+struct TabDrag(usize, SharedString);
+
+impl Render for TabDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().px_3().h(px(28.)).flex().items_center().rounded(px(8.)).bg(ui::card()).border_1().border_color(ui::hairline()).shadow_md()
+            .text_sm().text_color(ui::text()).max_w(px(220.)).truncate().child(self.1.clone())
+    }
 }

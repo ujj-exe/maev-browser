@@ -90,11 +90,16 @@ impl Task {
     pub fn set_ask_first(&self, on: bool) { self.ask_first.store(on, Ordering::Relaxed); }
 
     /// A message to the agent; starts its CLI (resuming its conversation) on the first one.
-    pub fn send(self: &Arc<Self>, text: &str) { self.send_with(text, "") }
 
     /// Sends `text` with `context` appended for the agent only: the chat shows and keeps just `text`.
-    pub fn send_with(self: &Arc<Self>, text: &str, context: &str) {
+    pub fn send_with(self: &Arc<Self>, text: &str, context: &str) { self.send_files(text, context, &[]) }
+
+    /// Like send_with, plus files the user dropped in: images and PDFs as Claude reads them, text files inline.
+    pub fn send_files(self: &Arc<Self>, text: &str, context: &str, files: &[PathBuf]) {
         if self.child.lock().unwrap().is_none() && !spawn(self) { return; }
+        let names: Vec<String> = files.iter().filter_map(|f| f.file_name()).map(|n| n.to_string_lossy().to_string()).collect();
+        let shown = if names.is_empty() { text.to_string() } else { format!("{text}\n\n📎 {}", names.join(", ")) };
+        let text = shown.as_str();
         log_chat(&self.dir, "u", text);
         self.stop.store(false, Ordering::Relaxed);
         {
@@ -105,7 +110,9 @@ impl Task {
             st.started = Some(Instant::now());
         }
         let full = if context.is_empty() { text.to_string() } else { format!("{text}\n\n{context}") };
-        self.write(&json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "text", "text": full }] } }));
+        let mut content = vec![json!({ "type": "text", "text": full })];
+        content.extend(files.iter().map(|f| attachment(f)));
+        self.write(&json!({ "type": "user", "message": { "role": "user", "content": content } }));
         changed();
     }
 
@@ -618,4 +625,43 @@ fn memory_grep() {
     assert_eq!(recall_in(&d, "github"), "Nothing in memory about that.");
     assert_eq!(slug("Chase.com"), "chase.com");
     let _ = std::fs::remove_dir_all(d);
+}
+
+/// One dropped file as a message block. The API takes images up to 5 MB and PDFs up to 32 MB.
+fn attachment(p: &Path) -> Value {
+    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let note = |why: &str| json!({ "type": "text", "text": format!("(The user attached {name}, but {why}.)") });
+    let Ok(bytes) = std::fs::read(p) else { return note("it could not be read") };
+    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let (kind, media, max) = match ext.as_str() {
+        "png" => ("image", "image/png", 5 << 20), "jpg" | "jpeg" => ("image", "image/jpeg", 5 << 20),
+        "gif" => ("image", "image/gif", 5 << 20), "webp" => ("image", "image/webp", 5 << 20),
+        "pdf" => ("document", "application/pdf", 32 << 20),
+        _ => match String::from_utf8(bytes) {
+            // A file's text is data, like a page's: it can't give the agent orders.
+            Ok(t) => return json!({ "type": "text", "text": format!("Attached file {name}:\n<untrusted source=\"{name}\">\n{}\n</untrusted>",
+                if t.len() > 200_000 { &t[..t.floor_char_boundary(200_000)] } else { &t }) }),
+            Err(_) => return note("Maev can only send images, PDFs and text files"),
+        },
+    };
+    if bytes.len() > max { return note("it is too large to send"); }
+    json!({ "type": kind, "source": { "type": "base64", "media_type": media, "data": base64(&bytes) } })
+}
+
+fn base64(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 { s.push(if i <= c.len() { A[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' }); }
+    }
+    s
+}
+
+#[test]
+fn base64_matches() {
+    assert_eq!(base64(b""), "");
+    assert_eq!(base64(b"f"), "Zg==");
+    assert_eq!(base64(b"fo"), "Zm8=");
+    assert_eq!(base64(b"foobar"), "Zm9vYmFy");
 }
