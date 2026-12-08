@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MPL--2.0-blue" alt="MPL-2.0"></a>
-  <img src="https://img.shields.io/badge/platform-macOS%2014%2B-black" alt="macOS 14+">
+  <img src="https://img.shields.io/badge/platform-macOS%2012%2B-black" alt="macOS 12+">
   <img src="https://img.shields.io/badge/built%20with-Rust-orange" alt="Rust">
   <img src="https://img.shields.io/badge/vault-X25519%20%2B%20ML--KEM--768-6f42c1" alt="Post-quantum vault">
 </p>
@@ -24,7 +24,7 @@
 curl -fsSL https://raw.githubusercontent.com/ujj-exe/maev-browser/main/install.sh | sh
 ```
 
-Builds Maev from source and puts it in `/Applications`. Runs on Apple Silicon and Intel Macs with macOS 14 or later. Needs only Xcode's command line tools, not full Xcode; Rust is installed for you if it's missing. Agents also need the [`claude` CLI](https://docs.anthropic.com/en/docs/claude-code), installed and signed in.
+Builds Maev from source and puts it in `/Applications`. Runs on Apple Silicon and Intel Macs with macOS 12 or later. Needs only Xcode's command line tools, not full Xcode; Rust is installed for you if it's missing. Agents also need the [`claude` CLI](https://docs.anthropic.com/en/docs/claude-code), installed and signed in.
 
 **Updates:** Maev checks GitHub for a newer version at launch and every 6 hours. When there is one, an **Update** button appears in the toolbar: it rebuilds Maev in the background, then **Restart** opens the new build.
 

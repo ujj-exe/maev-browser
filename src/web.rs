@@ -135,7 +135,7 @@ fn make(agent: bool) -> Tab {
         wv.setNavigationDelegate(Some(ProtocolObject::from_ref(&*h)));
         wv.setAllowsBackForwardNavigationGestures(true);
         wv.setAllowsMagnification(true);
-        wv.setInspectable(std::env::var_os("MAEV_DEBUG").is_some());
+        spi(&wv, c"setInspectable:", std::env::var_os("MAEV_DEBUG").is_some()); // macOS 13.3+
     }
     if agent { spi(&wv, c"_setWindowOcclusionDetectionEnabled:", false); }
     let id = NEXT.get();
@@ -168,7 +168,7 @@ pub fn start(shield_on: bool) {
         // Without "Safari" in the user agent, sites like Google serve a lesser page.
         c.setApplicationNameForUserAgent(Some(&ns("Version/26.0 Safari/605.1.15")));
         let p = c.preferences();
-        p.setElementFullscreenEnabled(true);
+        spi(&p, c"setElementFullscreenEnabled:", true); // macOS 12.3+
         if agent {
             spi(&p, c"_setHiddenPageDOMTimerThrottlingEnabled:", false);
             spi(&p, c"_setPageVisibilityBasedProcessSuppressionEnabled:", false);
