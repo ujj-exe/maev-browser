@@ -2,7 +2,7 @@
 //! /Applications checks GitHub for a newer commit than the one it was built from, and a toolbar button
 //! rebuilds it in the background, then restarts into the new build.
 
-use std::{process::Command, sync::atomic::{AtomicU8, Ordering::Relaxed}, time::Duration};
+use std::{process::Command, sync::{OnceLock, atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed}}, time::Duration};
 
 pub const NONE: u8 = 0;
 pub const AVAILABLE: u8 = 1;
@@ -10,6 +10,12 @@ pub const INSTALLING: u8 = 2;
 pub const READY: u8 = 3;
 pub const FAILED: u8 = 4;
 pub static STATE: AtomicU8 = AtomicU8::new(NONE);
+/// The last check: when (unix seconds, 0 = never), whether GitHub answered, and whether one is running.
+static LAST: AtomicU64 = AtomicU64::new(0);
+static OK: AtomicBool = AtomicBool::new(false);
+static CHECKING: AtomicBool = AtomicBool::new(false);
+/// Check now waits this long after any check: at most 30 an hour, under GitHub's 60 unauthenticated calls an hour.
+const GAP: u64 = 120;
 
 const APP: &str = "/Applications/Maev.app";
 const REPO: &str = "https://api.github.com/repos/ujj-exe/maev-browser/commits/main";
@@ -18,6 +24,11 @@ const INSTALL: &str = "https://raw.githubusercontent.com/ujj-exe/maev-browser/ma
 /// The commit this build came from (written by the bundler). Only the installed copy updates itself;
 /// a dev build in target/ never does.
 fn built() -> Option<String> {
+    static B: OnceLock<Option<String>> = OnceLock::new();
+    B.get_or_init(read_built).clone()
+}
+
+fn read_built() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     if !exe.starts_with(APP) { return None; }
     let c = std::fs::read_to_string(exe.parent()?.parent()?.join("Resources/commit")).ok()?;
@@ -30,14 +41,47 @@ fn newer(built: &str, latest: &str) -> bool { latest.len() == 40 && latest != bu
 pub fn watch() {
     let Some(b) = built() else { return };
     std::thread::spawn(move || loop {
-        if STATE.load(Relaxed) == NONE {
-            let out = Command::new("curl").args(["-fsS", "-m", "15", "-H", "Accept: application/vnd.github.sha", REPO]).output();
-            if let Some(o) = out.ok().filter(|o| o.status.success()) {
-                if newer(&b, String::from_utf8_lossy(&o.stdout).trim()) { STATE.store(AVAILABLE, Relaxed); }
-            }
-        }
+        if STATE.load(Relaxed) == NONE && !CHECKING.swap(true, Relaxed) { check(&b); }
         std::thread::sleep(Duration::from_secs(3600));
     });
+}
+
+fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
+
+/// One call to GitHub. The caller has set CHECKING.
+fn check(b: &str) {
+    let out = Command::new("curl").args(["-fsS", "-m", "15", "-H", "Accept: application/vnd.github.sha", REPO]).output();
+    let latest = out.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    OK.store(latest.is_some(), Relaxed);
+    if latest.is_some_and(|l| newer(b, &l)) { STATE.store(AVAILABLE, Relaxed); }
+    LAST.store(now(), Relaxed);
+    CHECKING.store(false, Relaxed);
+    crate::runner::DIRTY.store(true, Relaxed); // redraw the settings line
+}
+
+/// Settings' Check now. Does nothing within GAP of the last check, or while one runs.
+pub fn check_now() {
+    let Some(b) = built() else { return };
+    if STATE.load(Relaxed) != NONE || now().saturating_sub(LAST.load(Relaxed)) < GAP || CHECKING.swap(true, Relaxed) { return; }
+    std::thread::spawn(move || check(&b));
+}
+
+/// The settings line under Updates.
+pub fn status() -> String {
+    if built().is_none() { return "Only the copy installed in /Applications updates itself".into(); }
+    if CHECKING.load(Relaxed) { return "Checking…".into(); }
+    match STATE.load(Relaxed) {
+        AVAILABLE => return "Update available: Update is in the toolbar".into(),
+        INSTALLING => return "Updating…".into(),
+        READY => return "Restart Maev to finish updating".into(),
+        FAILED => return "The update failed".into(),
+        _ => {}
+    }
+    let last = LAST.load(Relaxed);
+    if last == 0 { return "Not checked yet".into(); }
+    let mins = now().saturating_sub(last) / 60;
+    let when = if mins == 0 { "just now".to_string() } else { format!("{mins} min ago") };
+    if OK.load(Relaxed) { format!("Up to date · checked {when}") } else { format!("Couldn't reach GitHub · tried {when}") }
 }
 
 /// Rebuilds and replaces /Applications/Maev.app; the running app keeps going until restart().

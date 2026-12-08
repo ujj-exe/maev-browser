@@ -1569,7 +1569,13 @@ impl Maev {
                 .child(line())
                 .child(setting("Tabs on top", "Show tabs in a row above the page instead of in the sidebar.")
                     .child(self.switch("top_tabs", self.top_tabs)
-                        .on_click(cx.listener(|v, _, window, cx| { v.top_tabs = !v.top_tabs; set_pref("top_tabs", if v.top_tabs { "1" } else { "0" }); v.sync_size(window); cx.notify(); })))))
+                        .on_click(cx.listener(|v, _, window, cx| { v.top_tabs = !v.top_tabs; set_pref("top_tabs", if v.top_tabs { "1" } else { "0" }); v.sync_size(window); cx.notify(); }))))
+                .child(line())
+                .child(setting("Updates", "Maev checks GitHub every hour. Check now looks right away.")
+                    .child(div().flex_none().flex().items_center().gap_3()
+                        .child(div().text_sm().text_color(ui::muted()).child(update::status()))
+                        .child(button(("check-updates", 0), "Check now")
+                            .on_click(cx.listener(|_, _, _, cx| { update::check_now(); cx.notify(); }))))))
                 .child(import_card)
                 .into_any_element(),
             1 => {
