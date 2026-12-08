@@ -286,8 +286,13 @@ fn now_secs() -> u64 { std::time::SystemTime::now().duration_since(std::time::UN
 /// History file: one visit per line, `time<TAB>url<TAB>title<TAB>favicon`.
 /// History is an append-only log: a later line for the same (time, url) replaces the earlier one
 /// (a title or icon that arrived after the visit). Compacted on load when it has grown with such lines.
+/// History older than this is dropped at launch (on top of the 5000-visit cap).
+const HISTORY_DAYS: u64 = 30;
+
 fn load_history() -> Vec<Visit> {
-    let (out, lines) = parse_history(&pref("history"));
+    let (mut out, lines) = parse_history(&pref("history"));
+    let cutoff = now_secs().saturating_sub(HISTORY_DAYS * 86_400);
+    out.retain(|v| v.time >= cutoff);
     if lines > out.len() { save_history(&out); }
     out
 }
@@ -2039,6 +2044,8 @@ impl Maev {
                 for (n, s) in st.steps.iter().enumerate().skip(seen) {
                     if let runner::Step::Tool { kind: "browse", done: true, .. } = s {
                         if !self.shots.contains_key(&(t.id, n)) { if let Some(img) = agent_shot() { self.shots.insert((t.id, n), img.clone()); self.last_shot = Some(img); } }
+                        // Each is a full page picture in memory: keep the latest steps' only.
+                        if self.shots.len() > 60 { if let Some(k) = self.shots.keys().min().copied() { self.shots.remove(&k); } }
                     }
                 }
             }
@@ -2530,6 +2537,24 @@ impl Render for DlMenu {
     }
 }
 
+/// At launch, off the main thread: empties WebKit's page cache once it passes 500 MB, and deletes cookie
+/// temp files a crashed or killed Maev left behind (a live one is minutes old at most).
+fn trim_storage() {
+    fn size(p: &std::path::Path) -> u64 {
+        std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => size(&e.path()),
+            _ => e.metadata().map_or(0, |m| m.len()),
+        }).sum()
+    }
+    let lib = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library");
+    if size(&lib.join("Caches/app.maev.browser")) > 500 << 20 { engine::on_main(web::clear_cache); }
+    let day = Duration::from_secs(86_400);
+    for e in std::fs::read_dir(lib.join("HTTPStorages")).into_iter().flatten().flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a > day));
+        if old && e.file_name().to_string_lossy().starts_with("app.maev.browser.binarycookies_tmp_") { let _ = std::fs::remove_file(e.path()); }
+    }
+}
+
 /// MAEV_PERF=1: logs time to first frame and slow redraws (stderr).
 static PERF: std::sync::LazyLock<Option<Instant>> = std::sync::LazyLock::new(|| std::env::var_os("MAEV_PERF").map(|_| Instant::now()));
 
@@ -2550,6 +2575,7 @@ fn main() {
         ui::load_theme();
         shield::ON.store(pref("shield").trim() != "0", std::sync::atomic::Ordering::Relaxed);
         web::start(pref("shield").trim() != "0");
+        std::thread::spawn(trim_storage);
         web::watch_keys();
         update::watch();
         let opts = WindowOptions {
