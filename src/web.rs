@@ -71,7 +71,8 @@ addEventListener('mousedown', () => m.postMessage('f'), true);
   addEventListener('drop', () => { clearTimeout(hide); show(false); });
 }
 // Typing in a field: Maev plays its key sound (Space bigger).
-addEventListener('keydown', e => { const t = e.target; if (!e.isTrusted || e.metaKey || e.ctrlKey || !(t.isContentEditable || /^(INPUT|TEXTAREA)$/.test(t.tagName))) return;
+// The real target: inside a shadow root (X's composer) e.target is only the host element.
+addEventListener('keydown', e => { const t = e.composedPath()[0] || e.target; if (!e.isTrusted || e.metaKey || e.ctrlKey || !t || !(t.isContentEditable || /^(INPUT|TEXTAREA)$/.test(t.tagName))) return;
   if (e.key === ' ') m.postMessage('k '); else if (e.key.length === 1 || e.key === 'Backspace' || e.key === 'Enter') m.postMessage('kx'); }, true);
 if (window === top) {
   let had = null;
