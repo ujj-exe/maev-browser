@@ -16,6 +16,35 @@ use std::collections::HashMap;
 /// Maev's own script world: page scripts can't see or change anything in it, and only it can message Maev.
 pub const WORLD: &str = "maev";
 
+/// Reader mode's page script: score each block by the paragraph text inside it, keep the best one, drop the rest.
+const READER_JS: &str = r#"(() => {
+  if (document.documentElement.dataset.maevReader) return location.reload();
+  const score = new Map(), add = (e, n) => e && score.set(e, (score.get(e) || 0) + n);
+  for (const p of document.querySelectorAll('p, pre')) {
+    const n = p.textContent.trim().length; if (n < 60) continue;
+    add(p.parentElement, n); add(p.parentElement && p.parentElement.parentElement, n / 2);
+  }
+  let best = null, top = 0; for (const [e, n] of score) if (n > top) { best = e; top = n; }
+  if (!best || top < 500) return alert('There is no article on this page to read.');
+  const body = best.cloneNode(true);
+  body.querySelectorAll('script,style,noscript,iframe,form,button,input,nav,aside,footer,header,svg,[aria-hidden=true],[hidden]').forEach(e => e.remove());
+  body.querySelectorAll('*').forEach(e => { for (const a of [...e.attributes]) if (!['href', 'src', 'srcset', 'alt'].includes(a.name)) e.removeAttribute(a.name); });
+  const h1 = document.querySelector('h1'), title = (h1 && h1.textContent.trim()) || document.title;
+  const css = `:root{color-scheme:light dark}body{margin:0;background:#fbfbf8;color:#1d1d1f}
+    article{max-width:680px;margin:0 auto;padding:56px 24px 96px;font:20px/1.65 ui-serif,Georgia,serif}
+    h1{font:700 36px/1.2 -apple-system,system-ui,sans-serif;margin:0 0 8px}.src{font:14px -apple-system,system-ui,sans-serif;opacity:.6;margin-bottom:40px}
+    h2,h3{font-family:-apple-system,system-ui,sans-serif;line-height:1.3}a{color:#0a66d8}img,video{max-width:100%;height:auto;border-radius:8px}
+    pre{overflow:auto;font-size:15px;background:#0000000d;padding:12px;border-radius:8px}blockquote{margin-left:0;padding-left:20px;border-left:3px solid #8884}
+    @media (prefers-color-scheme:dark){body{background:#1c1c1e;color:#e8e8ea}a{color:#5aa6ff}pre{background:#ffffff12}}`;
+  document.documentElement.innerHTML = '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style></style><title></title></head><body><article><h1></h1><div class="src"></div></article></body>';
+  document.querySelector('style').textContent = css;
+  document.title = title; document.querySelector('h1').textContent = title;
+  document.querySelector('.src').textContent = location.hostname.replace(/^www\./, '');
+  if (body.querySelector('h1')) body.querySelector('h1').remove();
+  document.querySelector('article').append(...body.childNodes);
+  document.documentElement.dataset.maevReader = '1'; scrollTo(0, 0);
+})()"#;
+
 /// Agent tab size while you're not looking at it.
 const AGENT_W: f64 = 1440.;
 const AGENT_H: f64 = 900.;
@@ -126,6 +155,12 @@ impl Tab {
     /// shortcut: WebKit's private _setPageMuted: (no public tab mute); does nothing if a WebKit lacks it.
     pub fn set_muted(&self, on: bool) {
         if self.wv.respondsToSelector(sel!(_setPageMuted:)) { let _: () = unsafe { msg_send![&*self.wv, _setPageMuted: on as usize] }; }
+    }
+    /// Reader mode: swaps the page for its article text in a plain layout; again (or a reload) brings the page back.
+    /// shortcut: picks the block with the most paragraph text, not a full Readability port; fine for articles and blogs.
+    pub fn reader(&self) {
+        let world = unsafe { WKContentWorld::worldWithName(&ns(WORLD), mtm()) };
+        unsafe { self.wv.evaluateJavaScript_inFrame_inContentWorld_completionHandler(&ns(READER_JS), None, &world, None) };
     }
     /// The system print dialog (also Save as PDF), as a sheet on the window.
     pub fn print(&self) {
@@ -496,6 +531,7 @@ fn download_started(dl: &WKDownload, h: &Handler) {
     let id = DLS.with_borrow(|d| d.len() as u32 + 1);
     DLS.with_borrow_mut(|d| d.push((id, dl.retain())));
     crate::DOWNLOADS.with_borrow_mut(|d| d.push(crate::Download { id, name: "download".into(), ..Default::default() }));
+    crate::DL_STARTED.set(true);
     crate::DIRTY.set(true);
 }
 

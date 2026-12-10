@@ -52,7 +52,7 @@ struct Download { id: u32, name: String, path: String, received: i64, total: i64
 struct Visit { time: u64, url: String, title: String, icon: String }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Shortcut { NewTab, CloseTab, Reopen, FocusAddress, Reload, Back, Forward, Tab(usize), Step(isize), CopyUrl, Find, Print, HardReload, History, Pin, Private, Quit, Zoom(i32), Panel }
+enum Shortcut { NewTab, CloseTab, Reopen, FocusAddress, Reload, Back, Forward, Tab(usize), Step(isize), CopyUrl, Find, Print, HardReload, History, Pin, Private, Quit, Zoom(i32), Panel, Reader }
 
 /// ⌘-key → browser shortcut (Windows virtual-key codes).
 fn shortcut_for(vk: i32, shift: bool) -> Option<Shortcut> {
@@ -62,7 +62,7 @@ fn shortcut_for(vk: i32, shift: bool) -> Option<Shortcut> {
         (0x51, false) => Shortcut::Quit,
         // ⌘⇧T reopen, ⌘⇧[ / ⌘⇧] previous / next tab, ⌘⇧C copy the page's address
         (0x54, true) => Shortcut::Reopen, (0xDB, true) => Shortcut::Step(-1), (0xDD, true) => Shortcut::Step(1), (0x43, true) => Shortcut::CopyUrl,
-        (0x46, false) => Shortcut::Find,
+        (0x46, false) => Shortcut::Find, (0x45, true) => Shortcut::Reader, // ⌘⇧E reader mode (⌘⇧R is hard reload)
         (0x50, false) => Shortcut::Print, (0x52, true) => Shortcut::HardReload, (0x59, false) => Shortcut::History, (0x44, false) => Shortcut::Pin, (0x4E, true) => Shortcut::Private,
         // ⌘= / ⌘+ / ⌘- / ⌘0, as Chrome. Zoom(+1 in, -1 out, 0 reset)
         (0xBB | 0x6B, _) => Shortcut::Zoom(1), (0xBD | 0x6D, _) => Shortcut::Zoom(-1), (0x30, false) => Shortcut::Zoom(0),
@@ -98,6 +98,8 @@ thread_local! {
     static AGENT_TAB: Cell<bool> = const { Cell::new(false) };
     /// Downloads this session, in start order; updated by WebKit's download delegate.
     static DOWNLOADS: RefCell<Vec<Download>> = const { RefCell::new(Vec::new()) };
+    /// A download just started: open the downloads popup so its progress shows.
+    static DL_STARTED: Cell<bool> = const { Cell::new(false) };
     /// Browser shortcuts caught while a page had the keyboard.
     static SHORTCUTS: RefCell<Vec<Shortcut>> = const { RefCell::new(Vec::new()) };
     /// Content card corner radius: the window's radius minus the inset, so the corners are concentric.
@@ -785,7 +787,7 @@ impl Maev {
         let url = self.tab_url(i).is_some();
         let sound = self.tabs.get(i).cloned().flatten().map(|b| self.info(Some(&b))).filter(|p| p.audible || p.muted);
         let mut items: Vec<&'static str> = vec![];
-        if url { items.extend(["Duplicate", "Copy link"]); }
+        if url { items.extend(["Duplicate", "Copy link", "Reader mode"]); }
         if let Some(p) = sound { items.push(if p.muted { "Unmute tab" } else { "Mute tab" }); }
         if self.tabs.len() > 1 { items.push("Close other tabs"); }
         items.push("Close tab");
@@ -808,6 +810,7 @@ impl Maev {
                 self.toasts.push("check", "Link copied".into(), String::new(), None);
             },
             "Mute tab" | "Unmute tab" => self.toggle_mute(i),
+            "Reader mode" => if let Some(b) = self.tabs[i].clone() { self.activate(i, window, cx); b.reader() },
             "Close other tabs" => self.close_others(i, window, cx),
             "Close tab" => self.close_tab(i, window, cx),
             _ => {}
@@ -908,6 +911,7 @@ impl Maev {
             Shortcut::Forward => if let Some(b) = b { b.go_forward() },
             Shortcut::Reopen => self.reopen(window, cx),
             Shortcut::Print => if let Some(b) = self.page_browser() { b.print() },
+            Shortcut::Reader => if let Some(b) = self.page_browser() { b.reader() },
             Shortcut::HardReload => if let Some(b) = b { b.reload_fresh() },
             Shortcut::History => { self.settings = Some(1); window.focus(&self.focus, cx); self.sync_size(window); cx.notify(); }
             Shortcut::Pin => self.toggle_pin(cx),
@@ -984,6 +988,7 @@ impl Maev {
         if runner::DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed) || tick { self.watch_tasks(cx); cx.notify(); }
         for b in self.tabs.iter().flatten().chain(web::agent_tab().as_ref()) { b.poll(); }
         web::poll_downloads();
+        if DL_STARTED.take() { self.open_downloads(window, cx); }
         // The bar is for web pages: settings, the vault, chat or the start page send it away.
         if let Some(h) = self.float.filter(|_| self.cur().is_none() || self.chat.is_some() || self.settings.is_some()) {
             let _ = h.update(cx, |b, w, cx| b.close(w, cx));
@@ -2765,16 +2770,19 @@ impl Render for DlMenu {
         let icon = |name: &str| Icon::empty().path(format!("icons/{name}.svg")).size_4().text_color(ui::muted());
         let items = DOWNLOADS.with_borrow(|d| d.iter().rev().take(5).cloned().collect::<Vec<_>>());
         if items.iter().any(|d| !d.done && !d.canceled) { window.request_animation_frame(); } // live progress
+        let sweep = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis()) % 1400) as f32 / 1400. * 1.3 - 0.3;
         let rows: Vec<_> = items.into_iter().map(|d| {
             let status = if d.canceled { "Canceled".to_string() } else if d.done { fmt_size(d.received) }
-                else if d.total > 0 { format!("{} of {}", fmt_size(d.received), fmt_size(d.total)) } else { fmt_size(d.received) };
+                else if d.total > 0 { format!("{} of {} · {}%", fmt_size(d.received), fmt_size(d.total), d.received * 100 / d.total) } else { format!("{} so far", fmt_size(d.received)) };
             let path = d.path.clone();
             div().id(("dl", d.id as usize)).h(px(52.)).flex().items_center().gap_2p5().px_2p5().rounded(px(8.)).hover(|d| d.bg(ui::hover()))
                 .child(icon("file"))
                 .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
                     .child(div().truncate().text_sm().text_color(ui::text()).child(d.name.clone()))
-                    .when(!d.done && !d.canceled && d.total > 0, |c| c.child(div().h(px(3.)).rounded_full().bg(ui::hover())
-                        .child(div().h_full().rounded_full().bg(rgb(ui::BLUE)).w(relative(d.received as f32 / d.total as f32)))))
+                    .when(!d.done && !d.canceled, |c| c.child(div().relative().h(px(5.)).rounded_full().bg(ui::hover()).overflow_hidden()
+                        .child(if d.total > 0 { div().h_full().rounded_full().bg(rgb(ui::BLUE)).w(relative(d.received as f32 / d.total as f32)) }
+                            // Size unknown: a short segment sweeps across instead.
+                            else { div().absolute().top_0().h_full().w(relative(0.3)).rounded_full().bg(rgb(ui::BLUE)).left(relative(sweep)) })))
                     .child(div().text_xs().text_color(ui::muted()).child(status)))
                 .when(d.done, |c| c.cursor_pointer().on_click(move |_, _, _| { let _ = std::process::Command::new("open").arg(&path).spawn(); }))
         }).collect();
