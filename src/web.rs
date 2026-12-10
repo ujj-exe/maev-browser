@@ -59,6 +59,17 @@ m.postMessage('a0');
 if (window === top) m.postMessage('e0');
 addEventListener('input', e => { if (e.isTrusted) m.postMessage('e1'); }, { capture: true, once: true });
 addEventListener('mousedown', () => m.postMessage('f'), true);
+// Dragging a file over a page that takes it (it cancels dragover, like a Twitter DM): a soft blur and a label, so you see where it goes.
+// pointer-events: none, so the drop still lands on the site's own drop zone. Hides 150 ms after the last dragover.
+{ let host, hide;
+  const show = on => { if (!host) { host = document.createElement('div'); const r = host.attachShadow({ mode: 'closed' });
+      r.innerHTML = '<style>:host{all:initial;position:fixed;inset:0;z-index:2147483647;pointer-events:none;opacity:0;transition:opacity .12s ease}div{position:absolute;inset:8px;border:2px solid rgba(10,132,255,.9);border-radius:14px;background:rgba(10,132,255,.08);backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px);display:flex;align-items:center;justify-content:center}span{font:600 15px -apple-system,system-ui,sans-serif;color:#fff;background:rgba(10,132,255,.95);padding:10px 18px;border-radius:999px;box-shadow:0 6px 24px rgba(0,0,0,.25)}</style><div><span>Drop to add</span></div>';
+      document.documentElement.append(host); }
+    host.style.opacity = on ? '1' : '0'; };
+  addEventListener('dragover', e => { if (!e.dataTransfer || ![...e.dataTransfer.types].includes('Files')) return;
+    show(e.defaultPrevented); clearTimeout(hide); hide = setTimeout(() => show(false), 150); });
+  addEventListener('drop', () => { clearTimeout(hide); show(false); });
+}
 // Typing in a field: Maev plays its key sound (Space bigger).
 addEventListener('keydown', e => { const t = e.target; if (!e.isTrusted || e.metaKey || e.ctrlKey || !(t.isContentEditable || /^(INPUT|TEXTAREA)$/.test(t.tagName))) return;
   if (e.key === ' ') m.postMessage('k '); else if (e.key.length === 1 || e.key === 'Backspace' || e.key === 'Enter') m.postMessage('kx'); }, true);
