@@ -13,6 +13,19 @@ pub fn content_view(window: &gpui_kit::Window) -> *mut std::ffi::c_void {
     }
 }
 
+/// The red close button: put the window away with macOS's own close animation, keeping it (and its tabs) for the Dock.
+static PUT_AWAY: std::sync::atomic::AtomicPtr<AnyObject> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+pub fn put_away(window: &gpui_kit::Window) {
+    let v = content_view(window) as *mut AnyObject;
+    if v.is_null() { return; }
+    unsafe { let w: *mut AnyObject = msg_send![v, window]; PUT_AWAY.store(w, Ordering::Relaxed); let _: () = msg_send![w, orderOut: std::ptr::null_mut::<AnyObject>()]; }
+}
+/// A Dock click: bring the put-away window back.
+pub fn bring_back() {
+    let w = PUT_AWAY.swap(std::ptr::null_mut(), Ordering::Relaxed);
+    if !w.is_null() { unsafe { let _: () = msg_send![w, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()]; } }
+}
+
 /// Apple's Liquid Glass (macOS 26 NSGlassEffectView) behind gpui, tinted a light blue-white.
 /// Falls back to the classic blur view on older macOS. Inserted like gpui's own blur view.
 /// Returns the window's corner radius, so inner corners can be drawn concentric with it.

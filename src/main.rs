@@ -404,6 +404,9 @@ fn query_encode(s: &str) -> String {
 impl Maev {
     fn new(window: &mut Window, cx: &mut Context<Self>, url: Option<String>) -> Self {
         let home = url.is_none();
+        // The red close button puts Maev's window away (macOS's close animation) instead of destroying its only window (which left a running app the Dock
+        // couldn't reopen). Tabs survive; a Dock click shows it again. ⌘Q still quits.
+        window.on_window_should_close(cx, |window, _| { native::put_away(window); false });
         // Pages paint themselves; the chrome follows their state (address, title, loading) every 33 ms.
         // shortcut: polling, not KVO; a few property reads per tab per tick.
         let pump = cx.spawn_in(window, async move |this, cx| loop {
@@ -2878,6 +2881,7 @@ fn main() {
         POPUPS.with_borrow_mut(|p| p.extend(urls.into_iter().filter(|u| u.starts_with("http"))));
         DIRTY.set(true);
     });
+    app.on_reopen(|_| native::bring_back());
     app.run(move |cx| {
         gpui_kit::init(cx);
         ui::load_theme();
