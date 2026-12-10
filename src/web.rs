@@ -59,6 +59,9 @@ m.postMessage('a0');
 if (window === top) m.postMessage('e0');
 addEventListener('input', e => { if (e.isTrusted) m.postMessage('e1'); }, { capture: true, once: true });
 addEventListener('mousedown', () => m.postMessage('f'), true);
+// Typing in a field: Maev plays its key sound (Space bigger).
+addEventListener('keydown', e => { const t = e.target; if (!e.isTrusted || e.metaKey || e.ctrlKey || !(t.isContentEditable || /^(INPUT|TEXTAREA)$/.test(t.tagName))) return;
+  if (e.key === ' ') m.postMessage('k '); else if (e.key.length === 1 || e.key === 'Backspace' || e.key === 'Enter') m.postMessage('kx'); }, true);
 if (window === top) {
   let had = null;
   const check = () => { const on = [...document.querySelectorAll('input[type=password]')].some(e => e.offsetParent && !e.disabled); if (on !== had) { had = on; m.postMessage('l' + (on ? 1 : 0)); } };
@@ -578,6 +581,7 @@ define_class!(
                 Some(("l", on)) => { let on = on == "1"; if crate::PAGES.with_borrow(|p| p.get(&id).map(|p| p.login)) != Some(on) { crate::page(id, |p| p.login = on); } }
                 Some(("e", on)) => { let on = on == "1"; crate::page(id, |p| p.edited = on); }
                 Some(("f", _)) => crate::clicked(id),
+                Some(("k", k)) => if !unsafe { msg.webView() }.is_some_and(|w| is_agent(&w)) { crate::sound::key(k) },
                 _ => {}
             }
         }

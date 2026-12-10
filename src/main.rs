@@ -4,6 +4,7 @@
 mod bar;
 mod blocks;
 mod engine;
+mod sound;
 mod mcp;
 mod import;
 mod motion;
@@ -646,6 +647,7 @@ impl Maev {
     }
 
     fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        sound::play(sound::Cue::Open);
         self.tabs.push(None);
         self.tab_task.push(None);
         self.asleep.push(None);
@@ -654,6 +656,7 @@ impl Maev {
     }
 
     fn close_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        sound::play(sound::Cue::Close);
         if i >= self.tabs.len() { return; }
         self.tab_task.remove(i);
         self.asleep.remove(i);
@@ -991,6 +994,8 @@ impl Maev {
         if runner::DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed) || tick { self.watch_tasks(cx); cx.notify(); }
         for b in self.tabs.iter().flatten().chain(web::agent_tab().as_ref()) { b.poll(); }
         web::poll_downloads();
+        let playing = self.tabs.iter().flatten().any(|b| { let p = self.info(Some(b)); p.audible && !p.muted });
+        sound::DUCK.store(playing, std::sync::atomic::Ordering::Relaxed);
         if DL_STARTED.take() { self.open_downloads(window, cx); }
         // The bar is for web pages: settings, the vault, chat or the start page send it away.
         if let Some(h) = self.float.filter(|_| self.cur().is_none() || self.chat.is_some() || self.settings.is_some()) {
@@ -1862,6 +1867,10 @@ impl Maev {
                     .child(self.switch("login", self.login)
                         .on_click(cx.listener(|v, _, _, cx| { v.login = !v.login; set_pref("login", if v.login { "1" } else { "0" }); native::login_item::set(v.login); cx.notify(); }))))
                 .child(line())
+                .child(setting("Interface sounds", "Soft sounds for typing, tabs, switches and agents.")
+                    .child(self.switch("sounds", sound::ON.load(std::sync::atomic::Ordering::Relaxed))
+                        .on_click(cx.listener(|_, _, _, cx| { let on = !sound::ON.load(std::sync::atomic::Ordering::Relaxed); sound::ON.store(on, std::sync::atomic::Ordering::Relaxed); set_pref("sounds", if on { "1" } else { "0" }); cx.notify(); }))))
+                .child(line())
                 .child(setting("Tabs on top", "Show tabs in a row above the page instead of in the sidebar.")
                     .child(self.switch("top_tabs", self.top_tabs)
                         .on_click(cx.listener(|v, _, window, cx| { v.top_tabs = !v.top_tabs; set_pref("top_tabs", if v.top_tabs { "1" } else { "0" }); v.sync_size(window); cx.notify(); }))))
@@ -2046,6 +2055,7 @@ impl Maev {
     }
 
     fn start_task(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        sound::play(sound::Cue::Tap);
         // New agent: the text is its job, and its first message. Otherwise the text goes to Maev.
         let i = if std::mem::take(&mut self.creating) { self.tasks.push(runner::create(text, self.ask_first)); self.tasks.len() - 1 } else { 0 };
         self.tasks[i].clone().send_files(text, "", &std::mem::take(&mut self.files));
@@ -2126,6 +2136,7 @@ impl Maev {
     /// On/off switch with a sliding knob; the caller adds its on_click.
     fn switch(&self, id: &'static str, on: bool) -> Stateful<Div> {
         div().id(id).relative().w(px(36.)).h(px(20.)).rounded_full().bg(ui::press())
+            .on_mouse_down(MouseButton::Left, move |_, _, _| sound::play(if on { sound::Cue::ToggleOff } else { sound::Cue::ToggleOn }))
             .child(div().absolute().size_full().rounded_full().bg(ui::accent()).opacity(self.motion.to(id, 1, on as u8 as f32, motion::SLIDE)))
             .child(ui::bevel(div().absolute().top(px(2.)).left(px(2. + self.motion.to(id, 0, if on { 16. } else { 0. }, motion::SLIDE)))
                 .size(px(16.)).rounded_full().bg(rgb(0xFFFFFF))))
@@ -2344,6 +2355,7 @@ impl Maev {
             if visible != Some(k) {
                 if now.2 && !asked && !self.panel { self.toasts.push("hand", format!("{} needs your OK", t.title), "Open to allow or deny".into(), Some(k)); }
             }
+            if was && !now.0 { sound::play(if st.error.is_some() { sound::Cue::Error } else { sound::Cue::Success }); }
             drop(st);
             self.prev.insert(t.id, now);
         }
@@ -2870,6 +2882,9 @@ fn main() {
         gpui_kit::init(cx);
         ui::load_theme();
         shield::ON.store(pref("shield").trim() != "0", std::sync::atomic::Ordering::Relaxed);
+        sound::ON.store(pref("sounds").trim() != "0", std::sync::atomic::Ordering::Relaxed);
+        // Typing in Maev's own fields (pages report their typing themselves).
+        cx.observe_keystrokes(|e, _, _| { let k = &e.keystroke; if !k.modifiers.platform && !k.modifiers.control { sound::key(if k.key == "space" { " " } else { &k.key }); } }).detach();
         std::thread::spawn(|| native::login_item::set(pref("login").trim() != "0")); // off the launch path
         web::start(pref("shield").trim() != "0");
         std::thread::spawn(trim_storage);
