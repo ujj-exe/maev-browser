@@ -551,7 +551,7 @@ define_class!(
             // Only web addresses: Maev's own loads skip WebKit's checks, so a page's window.open("file:///...")
             // would otherwise open (and let the agent read) local files.
             let web = req.URL().and_then(|u| u.scheme()).is_some_and(|s| { let s = s.to_string().to_lowercase(); s == "https" || s == "http" });
-            if !web {}
+            if !web { open_app_link(wv, &req); }
             else if agent_tab().is_some_and(|a| std::ptr::eq(&*a.wv, wv)) { unsafe { wv.loadRequest(&req) }; }
             else if let Some(u) = req.URL().and_then(|u| u.absoluteString()) {
                 let bg = unsafe { action.modifierFlags() }.contains(NSEventModifierFlags::Command) || unsafe { action.buttonNumber() } == 2;
@@ -624,6 +624,8 @@ define_class!(
             let bg = unsafe { action.modifierFlags() }.contains(NSEventModifierFlags::Command) || unsafe { action.buttonNumber() } == 2;
             let link = unsafe { action.navigationType() } == WKNavigationType::LinkActivated;
             let http = unsafe { action.request() }.URL().and_then(|u| u.absoluteString()).map(|s| s.to_string()).filter(|s| s.starts_with("http"));
+            // App links (claude://, zoommtg://, mailto: ...) go to the app that owns them, e.g. a sign-in handing back to its app.
+            if open_app_link(wv, &*unsafe { action.request() }) { return decide.call((WKNavigationActionPolicy::Cancel,)); }
             if bg && link && !agent_tab().is_some_and(|a| std::ptr::eq(&*a.wv, wv)) && let Some(u) = http {
                 if is_private(wv) { crate::PRIVATE_LINKS.with_borrow_mut(|b| b.push((u, true))); } else { crate::BACKGROUND.with_borrow_mut(|b| b.push(u)); }
                 crate::DIRTY.set(true);
@@ -717,6 +719,16 @@ thread_local! {
 }
 
 fn is_private(wv: &WKWebView) -> bool { id_of(wv).is_some_and(|id| PRIVATE.with_borrow(|p| p.contains(&id))) }
+
+/// App links (claude://, zoommtg://, mailto: ...) go to the app that owns them, e.g. a sign-in handing back to its app.
+/// True if the link was one (never opened for the agent); WebKit's own schemes stay in the page.
+fn open_app_link(wv: &WKWebView, req: &NSURLRequest) -> bool {
+    let Some(url) = req.URL() else { return false };
+    let Some(s) = url.scheme().map(|s| s.to_string().to_lowercase()) else { return false };
+    if ["http", "https", "about", "data", "blob", "file", "javascript"].contains(&s.as_str()) { return false; }
+    if !is_agent(wv) { NSWorkspace::sharedWorkspace().openURL(&url); }
+    true
+}
 
 fn is_agent(wv: &WKWebView) -> bool { agent_tab().is_some_and(|a| std::ptr::eq(&*a.wv, wv)) }
 
