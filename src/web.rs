@@ -62,7 +62,11 @@ addEventListener('mousedown', () => m.postMessage('f'), true);
 if (window === top) {
   let had = null;
   const check = () => { const on = [...document.querySelectorAll('input[type=password]')].some(e => e.offsetParent && !e.disabled); if (on !== had) { had = on; m.postMessage('l' + (on ? 1 : 0)); } };
-  new MutationObserver(() => { clearTimeout(check.t); check.t = setTimeout(check, 400); }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['type', 'style', 'class', 'hidden'] });
+  // Only added nodes, not style/class changes: grids like Pinterest change those every scroll frame, and recording them made scrolling lag.
+  // A sign-in box revealed by a click (style/class) is caught by the check after the click or focus.
+  const soon = () => { clearTimeout(check.t); check.t = setTimeout(check, 400); };
+  new MutationObserver(soon).observe(document, { childList: true, subtree: true });
+  addEventListener('click', soon, true); addEventListener('focusin', soon, true);
   check();
   // Sign-in submitted: the username and password, so Maev can offer to save them to the vault.
   const grab = () => { const p = [...document.querySelectorAll('input[type=password]')].find(e => e.value && e.offsetParent); if (!p) return;
