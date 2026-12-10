@@ -287,6 +287,29 @@ pub fn memory_pressure() -> bool {
     ok && level >= 2
 }
 
+/// Open at login: a LaunchAgent that opens this app bundle when you log in. Not SMAppService, which wants a signed app.
+pub mod login_item {
+    fn plist() -> std::path::PathBuf {
+        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/LaunchAgents/app.maev.browser.login.plist")
+    }
+    /// Rewritten each launch, so it follows the app if it moves. Skipped outside an .app (cargo run).
+    pub fn set(on: bool) {
+        if !on { let _ = std::fs::remove_file(plist()); return; }
+        let Some(app) = std::env::current_exe().ok().and_then(|e| e.ancestors().nth(3).map(|p| p.to_path_buf())).filter(|p| p.extension().is_some_and(|x| x == "app")) else { return };
+        let esc = app.to_string_lossy().replace('&', "&amp;").replace('<', "&lt;");
+        let xml = format!(r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>app.maev.browser.login</string>
+<key>ProgramArguments</key><array><string>/usr/bin/open</string><string>{esc}</string></array>
+<key>RunAtLoad</key><true/>
+</dict></plist>
+"#);
+        if let Some(d) = plist().parent() { let _ = std::fs::create_dir_all(d); }
+        let _ = std::fs::write(plist(), xml);
+    }
+}
+
 pub mod default_browser {
     use std::ffi::{c_char, c_void, CString};
     type Str = *const c_void;

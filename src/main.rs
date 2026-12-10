@@ -148,6 +148,8 @@ struct Maev {
     top_tabs: bool,
     /// Reopen last session's tabs at launch. On unless turned off: restored tabs stay asleep until opened.
     restore: bool,
+    /// Open Maev when you log in to the Mac. On unless turned off.
+    login: bool,
     /// Last session written to disk, to skip identical writes.
     session: String,
     /// Visited pages, oldest first.
@@ -485,7 +487,7 @@ impl Maev {
         let mut this = Self { tabs: vec![None], active: 0, favicons: vec![None; PINNED.len()], icons: HashMap::new(),
             focus: cx.focus_handle(), anim: None, ask: false, input, addr, find, finding: false, _subs: { let mut s = vec![sub, addr_sub, find_sub, hist_sub, reply_sub, quit]; s.extend(vsubs); s }, _pump: pump,
             settings: None, engine: ENGINES.iter().position(|e| e.0 == pref("search").trim()).unwrap_or(0),
-            restore: pref("restore").trim() != "0", top_tabs: pref("top_tabs").trim() == "1", session: String::new(),
+            restore: pref("restore").trim() != "0", login: pref("login").trim() != "0", top_tabs: pref("top_tabs").trim() == "1", session: String::new(),
             history: load_history(), addr_typed: String::new(), addr_fill: None, panel: false, float: None, bar_shut: None, drive_tab: None, agent_url: String::new(), seen: HashMap::new(), hist_q, cleared: [false; 3],
             tasks: runner::load_all(pref("ask_first").trim() != "0"), tab_task: vec![None], asleep: vec![None], used: vec![now_secs()], closed: Vec::new(), save_offer: None, vault_has: None, swept: 0, chat: None, live: 0, live_at: (16., 16.), live_drag: None, ask_first: pref("ask_first").trim() != "0", reply,
             open_steps: Default::default(), steps_scroll: ScrollHandle::new(), seen_steps: 0,
@@ -1826,6 +1828,10 @@ impl Maev {
                     .child(self.switch("restore", self.restore)
                         .on_click(cx.listener(|v, _, _, cx| { v.restore = !v.restore; set_pref("restore", if v.restore { "1" } else { "0" }); cx.notify(); }))))
                 .child(line())
+                .child(setting("Open at login", "Starts Maev when you log in to your Mac.")
+                    .child(self.switch("login", self.login)
+                        .on_click(cx.listener(|v, _, _, cx| { v.login = !v.login; set_pref("login", if v.login { "1" } else { "0" }); native::login_item::set(v.login); cx.notify(); }))))
+                .child(line())
                 .child(setting("Tabs on top", "Show tabs in a row above the page instead of in the sidebar.")
                     .child(self.switch("top_tabs", self.top_tabs)
                         .on_click(cx.listener(|v, _, window, cx| { v.top_tabs = !v.top_tabs; set_pref("top_tabs", if v.top_tabs { "1" } else { "0" }); v.sync_size(window); cx.notify(); }))))
@@ -2834,6 +2840,7 @@ fn main() {
         gpui_kit::init(cx);
         ui::load_theme();
         shield::ON.store(pref("shield").trim() != "0", std::sync::atomic::Ordering::Relaxed);
+        std::thread::spawn(|| native::login_item::set(pref("login").trim() != "0")); // off the launch path
         web::start(pref("shield").trim() != "0");
         std::thread::spawn(trim_storage);
         web::watch_keys();
