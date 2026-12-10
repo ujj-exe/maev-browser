@@ -2849,6 +2849,8 @@ fn import_from(list: Vec<import::Browser>) {
 }
 
 /// Recent downloads popup: the last 5 and a way to Finder. Closes when you click anywhere else.
+gpui_kit::actions!(maev, [QuitMaev]);
+
 struct DlMenu { owner: WeakEntity<Maev>, _sub: Subscription }
 
 impl DlMenu {
@@ -2935,6 +2937,9 @@ fn main() {
     app.run(move |cx| {
         gpui_kit::init(cx);
         ui::load_theme();
+        // The menu-bar app menu (click "Maev"): Quit at least. ⌘Q is handled as a page shortcut already.
+        cx.on_action(|_: &QuitMaev, cx| cx.quit());
+        cx.set_menus(vec![Menu { name: "Maev".into(), items: vec![MenuItem::action("Quit Maev", QuitMaev)], disabled: false }]);
         shield::ON.store(pref("shield").trim() != "0", std::sync::atomic::Ordering::Relaxed);
         sound::ON.store(pref("sounds").trim() != "0", std::sync::atomic::Ordering::Relaxed);
         // Typing in Maev's own fields (pages report their typing themselves).
