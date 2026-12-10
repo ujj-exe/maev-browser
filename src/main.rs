@@ -33,7 +33,7 @@ use std::{
 const SIDEBAR: f32 = 248.;
 const TOOLBAR: f32 = 54.;
 /// The optional tab row above the toolbar (Settings: Tabs on top).
-const STRIP: f32 = 47.; // tab row; its tabs centre at y 31, level with the traffic lights and sidebar toggle
+const STRIP: f32 = 38.; // tab row; its tabs centre at y 21, level with the traffic lights (moved up for it)
 const INSET: f32 = 8.;
 
 /// Pinned sites: (url, favicon PNG for light mode, for dark mode).
@@ -106,6 +106,10 @@ thread_local! {
     static SHORTCUTS: RefCell<Vec<Shortcut>> = const { RefCell::new(Vec::new()) };
     /// Content card corner radius: the window's radius minus the inset, so the corners are concentric.
     static CARD_R: Cell<f32> = const { Cell::new(8.) };
+    /// Tabs on top: whether the address row shows (it pushes the page down).
+    static BAR: Cell<bool> = const { Cell::new(true) };
+    /// Each page's height when it last stood still (see sync_size).
+    static HELD: RefCell<HashMap<usize, f32>> = RefCell::new(HashMap::new());
     static WIN_R: Cell<f32> = const { Cell::new(16.) }; // the window's corner radius now: 0 in full screen
     static WIN_R0: Cell<f32> = const { Cell::new(16.) }; // ...and out of it
     static FULL: Cell<bool> = const { Cell::new(false) };
@@ -441,6 +445,7 @@ impl Maev {
             Ev::PressEnter { .. } => {
                 let text = addr.read(cx).value().trim().to_string();
                 if !text.is_empty() { v.navigate(&text, window, cx); }
+                if v.top_tabs { window.blur(cx); }
             }
             Ev::Change { .. } => v.fill_in(addr, window, cx),
             _ => {}
@@ -914,7 +919,7 @@ impl Maev {
         match sc {
             Shortcut::NewTab => self.new_tab(window, cx),
             Shortcut::CloseTab => self.close_tab(self.active, window, cx),
-            Shortcut::FocusAddress => self.addr.update(cx, |a, cx| { a.focus(window, cx); a.select_all(window, cx); }),
+            Shortcut::FocusAddress => { self.addr.update(cx, |a, cx| { a.focus(window, cx); a.select_all(window, cx); }); native::take_keys(native::content_view(window)); }
             Shortcut::Reload => if let Some(b) = b { b.reload() },
             Shortcut::Back => if let Some(b) = b { b.go_back() },
             Shortcut::Forward => if let Some(b) = b { b.go_forward() },
@@ -1102,18 +1107,19 @@ impl Maev {
     }
 
     /// Where the page starts: below the toolbar, and the tab row when it's on.
-    fn top(&self) -> f32 { TOOLBAR + if self.top_tabs { STRIP - INSET } else { 0. } }
+    fn top(&self) -> f32 { if self.top_tabs { STRIP + if BAR.get() { TOOLBAR - INSET } else { 0. } } else { TOOLBAR } }
 
     fn sync_size(&self, window: &Window) {
         thread_local! { static SHOWN: RefCell<std::collections::HashSet<usize>> = RefCell::new(Default::default()); }
         let vs = window.viewport_size();
-        // With tabs on top the page runs to the window's right and bottom edges, so it takes the window's corner.
-        // With tabs on top the page runs into the window's own corners, which macOS rounds already: no mask.
-        let (gap, r) = if self.top_tabs { (0., 0.) } else { (INSET, CARD_R.get() - 1.) };
-        let w = (f32::from(vs.width) - SIDE.get() - gap) as i32;
+        // The page is a card inset in Maev's frame, all corners round with tabs on top, so the window and page read as one piece.
+        // Tabs on top: the page is a deep-cornered card set into the bar's frame.
+        let (gap, r) = (INSET, if self.top_tabs { 14. } else { CARD_R.get() - 1. });
+        let lead = if self.top_tabs { INSET } else { 0. };
+        let w = (f32::from(vs.width) - SIDE.get() - gap - lead) as i32;
         let h = (f32::from(vs.height) - self.top() - gap) as i32;
         let place = |view, x: f32, y: f32, w: f32, hh: f32, rr: f32, all: bool| native::set_frame(view, f32::from(vs.height) as f64,
-            (SIDE.get() + x) as f64, (self.top() + y) as f64, w as f64, hh as f64, rr as f64, all);
+            (SIDE.get() + lead + x) as f64, (self.top() + y) as f64, w as f64, hh as f64, rr as f64, all);
         // The open tab's page fills the area; in split view the tabs share it as a grid (see `grid`).
         let cols = self.columns();
         let cells = grid(cols.len(), w as f32, h as f32);
@@ -1132,14 +1138,18 @@ impl Maev {
                 if split { native::reveal(b.view(), motion::PAGE as f64); }
             }
             let m = |key, v| self.motion.to(key, id, v, motion::SLIDE);
+            let (ty, th) = (y, ch);
             let (x, y, cw, ch) = (m("px", x), m("py", y), m("pw", cw), m("ph", ch));
-            if split { place(b.view(), x, y, cw, ch, 10., true) } else { place(b.view(), x, y, cw, ch, r, false) }
+            // While the page slides up or down it keeps the size it last settled at (resizing every frame makes heavy pages
+            // relayout and stutter), no taller than where it's going; it takes its new height once it lands.
+            let ch = HELD.with_borrow_mut(|h| if (ty - y).abs() > 0.5 { h.get(&id).copied().unwrap_or(ch).min(th) } else { h.insert(id, ch); ch });
+            if split { place(b.view(), x, y, cw, ch, 10., true) } else { place(b.view(), x, y, cw, ch, r, self.top_tabs) }
         }
         // The agent's tab comes into the window while you look at it, and otherwise waits in its own
         // invisible window, where it keeps running at full speed.
         let agent_here = self.agent_tab().is_some() && self.settings.is_none() && self.chat.is_none();
         web::place_agent(agent_here.then(|| native::content_view(window)));
-        if let Some(a) = web::agent_tab().filter(|_| agent_here) { place(a.view(), 0., 0., w as f32, h as f32, r, false); }
+        if let Some(a) = web::agent_tab().filter(|_| agent_here) { place(a.view(), 0., 0., w as f32, h as f32, r, self.top_tabs); }
         VIEW.set((w, h, window.scale_factor()));
     }
 }
@@ -1370,7 +1380,10 @@ impl gpui_kit::Render for Maev {
             self.sync_size(window);
         }
         // The band reaches below the tab row so its rounded bottom corners hide under the page.
-        native::set_glass_band(self.top_tabs.then_some((STRIP + WIN_R.get() + 4.) as f64));
+        native::set_glass_band(None);
+        // Tabs on top: the traffic lights move up into the slim tab row; the sidebar keeps them level with its toggle.
+        thread_local! { static LIGHTS_UP: Cell<bool> = const { Cell::new(false) }; }
+        if LIGHTS_UP.replace(self.top_tabs) != self.top_tabs { window.set_traffic_light_position(point(px(16.), px(if self.top_tabs { 14. } else { 24. }))); }
         let moving = self.toasts.step(dt) | self.slide.step(dt) | self.toggle.step(dt) | self.roll_timer.step(dt) | self.roll_ctx.step(dt);
         if moving { window.request_animation_frame(); } else { self.clock.park(); }
         // Tabs on top has no sidebar: the toolbar opens chat and Settings, and their pages list agents and sections.
@@ -1479,7 +1492,11 @@ impl gpui_kit::Render for Maev {
                     .invisible().group_hover("tab", |d| d.visible()).hover(|d| d.bg(ui::press()))
                     .child(Icon::empty().path("icons/x.svg").size_3p5().text_color(ui::muted()))
                     .on_click(cx.listener(move |v, _, window, cx| { cx.stop_propagation(); v.close_tab(i, window, cx); })))
-                .on_click(cx.listener(move |v, _, window, cx| v.activate(i, window, cx)))
+                .on_click(cx.listener(move |v, _, window, cx| {
+                    if v.top_tabs && v.active == i && v.chat.is_none() && v.settings.is_none() {
+                        v.addr.update(cx, |a, cx| { a.focus(window, cx); a.select_all(window, cx); }); native::take_keys(native::content_view(window)); cx.notify();
+                    } else { v.activate(i, window, cx) }
+                }))
                 .on_mouse_down(MouseButton::Middle, cx.listener(move |v, _, window, cx| v.close_tab(i, window, cx)))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |v, e: &MouseDownEvent, window, cx| { cx.stop_propagation(); v.open_tab_menu(i, e.position, window); }))
                 // Drag a tab onto another to move it there.
@@ -1488,7 +1505,7 @@ impl gpui_kit::Render for Maev {
                 .on_drop(cx.listener(move |v, d: &TabDrag, window, cx| v.move_tab(d.0, i, window, cx)));
             match (top, active) {
                 // On top, the open tab is part of the page card below it, as in Chrome and Safari.
-                (true, true) => r.h(px(34.)).text_color(ui::text()),
+                (true, true) => r.h(px(28.)).mb(px(3.)).rounded(px(ui::R_SM)).bg(ui::hover_strong()).text_color(ui::text()),
                 (true, false) => r.h(px(28.)).mb(px(3.)).rounded(px(ui::R_SM)).text_color(ui::muted()).hover(|d| d.bg(ui::hover())),
                 (false, true) => ui::bevel(r.bg(ui::card())),
                 (false, false) => r.hover(|d| d.bg(ui::hover())),
@@ -1579,21 +1596,88 @@ impl gpui_kit::Render for Maev {
             } else { d }
         };
         let live = !home && self.settings.is_none();
-        // Tabs on top: in the window's title bar, above the card. The open tab reaches 1 px into the card,
-        // covering its top edge, so the two read as one shape. Drawn after the card so it paints over it.
-        let strip = div().absolute().top_0().left_0().right_0().pr_2().h(px(STRIP + 1.)).flex().items_end().gap_1().pl(px((if self.top_tabs { 86. } else { 120. } * p).max(WIN_R.get() + 30.)))
-            .child(ui::tab_slider(Some(self.active).filter(|_| self.chat.is_none())))
-            .children(strip_tabs.into_iter().map(|t| div().flex_1().min_w(px(56.)).max_w(px(240.)).flex().items_end().child(t.w_full())))
-            .child(div().id("strip-new").size(px(28.)).mb(px(3.)).flex_none().rounded(px(ui::R_SM)).flex().items_center().justify_center()
-                .hover(|d| d.bg(ui::hover_strong())).child(icon("plus", ui::muted()))
-                .on_click(cx.listener(|v, _, window, cx| v.new_tab(window, cx))))
-            // The rest of the bar moves the window.
-            .child(div().id("strip-drag").flex_1().h_full().on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move()));
-        let toolbar = div().h(px(TOOLBAR - INSET)).flex().items_center().gap_1p5().px_3().pl(px(12. + if self.top_tabs { 0. } else { 100. * p })).border_b_1().border_color(ui::hairline())
+        // Back, forward, reload, and the tool buttons: in the toolbar, or in the tab row with tabs on top (no toolbar there).
+        let navs = div().flex().flex_none().items_center().gap_1p5().when(self.top_tabs, |d| d.gap_1().mr_1())
             .child(nav("chevron-left", live && cur.back, |b| b.go_back()))
             .child(nav("chevron-right", live && cur.fwd, |b| b.go_forward()))
             // Reload turns into stop while the page loads.
-            .child(if cur.loading { nav("x", live, |b| b.stop_load()) } else { nav("rotate-cw", live, |b| b.reload()) })
+            .child(if cur.loading { nav("x", live, |b| b.stop_load()) } else { nav("rotate-cw", live, |b| b.reload()) });
+        let tools = div().flex().flex_none().items_center().gap_1p5().when(self.top_tabs, |d| d.gap_2().ml_3())
+            .when(!self.top_tabs, |d| d.child(div().size(px(30.)).flex().items_center().justify_center().child(icon("shield-check", ui::accent()))))
+            .when(live && cur.url.starts_with("http"), |d| {
+                let pinned = self.pins.iter().any(|p| p.0 == cur.url);
+                d.child(div().id("pin").square(30.).cursor_pointer()
+                    .hover(|d| d.bg(ui::hover_strong()))
+                    .child(icon(if pinned { "pin-off" } else { "pin" }, if pinned { ui::text() } else { ui::muted() }))
+                    .on_click(cx.listener(|v, _, _, cx| v.toggle_pin(cx))))
+            })
+            .when_some(self.downloads_button(cx), |d, b| d.child(b))
+            .when(self.split.len() > 1, |d| d.child(div().id("unsplit").square(30.).cursor_pointer()
+                .hover(|d| d.bg(ui::hover_strong())).bg(ui::hover())
+                .child(icon(if self.split.len() > 2 { "columns-3" } else { "columns-2" }, ui::accent()))
+                .on_click(cx.listener(|v, _, window, cx| { v.split.clear(); v.sync_size(window); cx.notify(); }))))
+            // A newer Maev is on GitHub: click to rebuild in the background, then again to restart into it.
+            .when(self.update_seen != update::NONE, |d| {
+                let (label, glyph) = match self.update_seen {
+                    update::AVAILABLE => ("Update", "circle-arrow-down"),
+                    update::INSTALLING => ("Updating…", "refresh-cw"),
+                    update::READY => ("Restart", "rotate-cw"),
+                    _ => ("Update failed, retry", "circle-arrow-down"),
+                };
+                d.child(div().id("update").h(px(30.)).px_2().gap_1().rounded(px(ui::R_SM)).flex().items_center().text_sm().cursor_pointer()
+                    .text_color(ui::accent()).hover(|d| d.bg(ui::hover_strong()))
+                    .child(icon(glyph, ui::accent())).child(label)
+                    .on_click(cx.listener(|v, _, _, cx| match v.update_seen {
+                        update::READY => { update::restart(); cx.quit(); }
+                        update::INSTALLING => {}
+                        _ => update::install(),
+                    })))
+            })
+            .child(div().id("vault").square(30.).cursor_pointer()
+                .hover(|d| d.bg(ui::hover_strong())).when(self.settings == Some(VAULT), |d| d.bg(ui::hover()))
+                .child(icon("key-round", if self.settings == Some(VAULT) { ui::text() } else { ui::muted() }))
+                .on_click(cx.listener(|v, _, window, cx| v.open_vault(window, cx))))
+            // Tabs on top has no sidebar: this opens (and closes) the agent chat instead.
+            .when(self.top_tabs, |d| {
+                let logo = match self.tasks.get(self.last_chat) { Some(t) => img(orb::image(t.color)), None => img(orb::flat(0x8E8E93)) };
+                d.child(div().id("maev-chat").square(30.).cursor_pointer()
+                    .hover(|d| d.bg(ui::hover_strong())).when(self.chat.is_some(), |d| d.bg(ui::hover()))
+                    .child(logo.size(px(20.)))
+                    .on_click(cx.listener(|v, _, window, cx| {
+                        if v.chat.is_some() { v.chat = None; v.sync_size(window); cx.notify(); }
+                        else if v.tasks.is_empty() { v.new_agent(window, cx); }
+                        else { v.open_task(v.last_chat.min(v.tasks.len() - 1), window, cx); }
+                    })))
+                // No sidebar switch here: one button flips light and dark.
+                .child(div().id("theme-toggle").square(30.).cursor_pointer()
+                    .hover(|d| d.bg(ui::hover_strong()))
+                    .child(icon(if ui::dark() { "sun" } else { "moon" }, ui::muted()))
+                    .on_click(cx.listener(|v, _, window, cx| v.set_dark(!ui::dark(), window, cx))))
+                .child(div().id("open-settings").square(30.).cursor_pointer()
+                    .hover(|d| d.bg(ui::hover_strong())).when(self.settings.is_some() && self.settings != Some(VAULT), |d| d.bg(ui::hover()))
+                    .child(icon("settings", if self.settings.is_some() && self.settings != Some(VAULT) { ui::text() } else { ui::muted() }))
+                    .on_click(cx.listener(|v, _, window, cx| {
+                        v.settings = if v.settings.is_some() { None } else { Some(0) };
+                        v.chat = None;
+                        v.sync_size(window);
+                        cx.notify();
+                    })))
+            });
+        let (navs_bar, navs_strip) = if self.top_tabs { (None, Some(navs)) } else { (Some(navs), None) };
+        let (tools_bar, tools_strip) = if self.top_tabs { (None, Some(tools)) } else { (Some(tools), None) };
+        // Tabs on top: the address row shows only while it's in use (⌘L, the search button) or has something to offer.
+        let bar = !self.top_tabs || (self.addr.read(cx).focus_handle(cx).is_focused(window) && native::gpui_has_keys(window))
+            || (self.finding && live)
+            || (self.agent_tab().is_some() && self.chat.is_none() && self.settings.is_none())
+            || self.save_offer.as_ref().is_some_and(|o| live && Some(o.0) == self.page_browser().map(|b| b.identifier()) && o.4.elapsed() < Duration::from_secs(180))
+            || vault::origin_of(&cur.url).is_some_and(|o| live && cur.login && self.save_offer.is_none() && match &self.vault_has {
+                Some(has) => has.iter().any(|(s, _)| vault::same_site(s, &o)),
+                None => vault::exists(),
+            })
+            || (live && self.page_browser().is_some_and(|b| (b.zoom_level() - 1.).abs() > 0.01));
+        if BAR.replace(bar) != bar { self.sync_size(window); }
+        let toolbar = div().h(px(TOOLBAR - INSET)).flex().items_center().gap_1p5().px_3().pl(px(12. + if self.top_tabs { 0. } else { 100. * p })).when(!self.top_tabs, |d| d.border_b_1().border_color(ui::hairline()))
+            .children(navs_bar)
             .child(div().flex_1().ml_2().flex().items_center().gap_2().text_sm().text_color(ui::text())
                 .child(icon("search", ui::muted()))
                 .child(if self.settings.is_some() { div().flex_1().text_color(ui::muted()).child("Settings").into_any_element() }
@@ -1606,7 +1690,6 @@ impl gpui_kit::Render for Maev {
                 .child(div().id("find-x").flex_none().square(22.)
                     .hover(|d| d.bg(ui::hover_strong())).child(icon("x", ui::muted()))
                     .on_click(cx.listener(|v, _, window, cx| v.close_find(window, cx))))))
-            .child(div().size(px(30.)).flex().items_center().justify_center().child(icon("shield-check", ui::accent())))
             .when_some(self.agent_tab().filter(|_| self.chat.is_none() && self.settings.is_none()), |d, k| {
                 let t = self.tasks[k].clone();
                 let running = t.state().running;
@@ -1638,65 +1721,21 @@ impl gpui_kit::Render for Maev {
                 .child(div().id("zoom").h(px(26.)).px_2().rounded(px(ui::R_SM)).bg(ui::hover()).flex().items_center().text_xs().text_color(ui::text())
                     .cursor_pointer().hover(|d| d.bg(ui::hover_strong())).child(format!("{:.0}%", z * 100.))
                     .on_click(cx.listener(|v, _, _, cx| { if let Some(b) = v.page_browser() { b.zoom(0); } cx.notify(); }))))
-            .when(live && cur.url.starts_with("http"), |d| {
-                let pinned = self.pins.iter().any(|p| p.0 == cur.url);
-                d.child(div().id("pin").square(30.).cursor_pointer()
-                    .hover(|d| d.bg(ui::hover_strong()))
-                    .child(icon(if pinned { "pin-off" } else { "pin" }, if pinned { ui::accent() } else { ui::muted() }))
-                    .on_click(cx.listener(|v, _, _, cx| v.toggle_pin(cx))))
-            })
-            .when_some(self.downloads_button(cx), |d, b| d.child(b))
-            .when(self.split.len() > 1, |d| d.child(div().id("unsplit").square(30.).cursor_pointer()
-                .hover(|d| d.bg(ui::hover_strong())).bg(ui::hover())
-                .child(icon(if self.split.len() > 2 { "columns-3" } else { "columns-2" }, ui::accent()))
-                .on_click(cx.listener(|v, _, window, cx| { v.split.clear(); v.sync_size(window); cx.notify(); }))))
-            // A newer Maev is on GitHub: click to rebuild in the background, then again to restart into it.
-            .when(self.update_seen != update::NONE, |d| {
-                let (label, glyph) = match self.update_seen {
-                    update::AVAILABLE => ("Update", "circle-arrow-down"),
-                    update::INSTALLING => ("Updating…", "refresh-cw"),
-                    update::READY => ("Restart", "rotate-cw"),
-                    _ => ("Update failed, retry", "circle-arrow-down"),
-                };
-                d.child(div().id("update").h(px(30.)).px_2().gap_1().rounded(px(ui::R_SM)).flex().items_center().text_sm().cursor_pointer()
-                    .text_color(ui::accent()).hover(|d| d.bg(ui::hover_strong()))
-                    .child(icon(glyph, ui::accent())).child(label)
-                    .on_click(cx.listener(|v, _, _, cx| match v.update_seen {
-                        update::READY => { update::restart(); cx.quit(); }
-                        update::INSTALLING => {}
-                        _ => update::install(),
-                    })))
-            })
-            .child(div().id("vault").square(30.).cursor_pointer()
-                .hover(|d| d.bg(ui::hover_strong())).when(self.settings == Some(VAULT), |d| d.bg(ui::hover()))
-                .child(icon("key-round", if self.settings == Some(VAULT) { ui::accent() } else { ui::muted() }))
-                .on_click(cx.listener(|v, _, window, cx| v.open_vault(window, cx))))
-            // Tabs on top has no sidebar: this opens (and closes) the agent chat instead.
-            .when(self.top_tabs, |d| {
-                let logo = match self.tasks.get(self.last_chat) { Some(t) => img(orb::image(t.color)), None => img(orb::flat(0x8E8E93)) };
-                d.child(div().id("maev-chat").square(30.).cursor_pointer()
-                    .hover(|d| d.bg(ui::hover_strong())).when(self.chat.is_some(), |d| d.bg(ui::hover()))
-                    .child(logo.size(px(20.)))
-                    .on_click(cx.listener(|v, _, window, cx| {
-                        if v.chat.is_some() { v.chat = None; v.sync_size(window); cx.notify(); }
-                        else if v.tasks.is_empty() { v.new_agent(window, cx); }
-                        else { v.open_task(v.last_chat.min(v.tasks.len() - 1), window, cx); }
-                    })))
-                // No sidebar switch here: one button flips light and dark.
-                .child(div().id("theme-toggle").square(30.).cursor_pointer()
-                    .hover(|d| d.bg(ui::hover_strong()))
-                    .child(icon(if ui::dark() { "sun" } else { "moon" }, ui::muted()))
-                    .on_click(cx.listener(|v, _, window, cx| v.set_dark(!ui::dark(), window, cx))))
-                .child(div().id("open-settings").square(30.).cursor_pointer()
-                    .hover(|d| d.bg(ui::hover_strong())).when(self.settings.is_some() && self.settings != Some(VAULT), |d| d.bg(ui::hover()))
-                    .child(icon("settings", if self.settings.is_some() && self.settings != Some(VAULT) { ui::text() } else { ui::muted() }))
-                    .on_click(cx.listener(|v, _, window, cx| {
-                        v.settings = if v.settings.is_some() { None } else { Some(0) };
-                        v.chat = None;
-                        v.sync_size(window);
-                        cx.notify();
-                    })))
-            });
+            .children(tools_bar);
+        // Tabs on top: in the window's title bar, above the card. The open tab reaches 1 px into the card,
+        // covering its top edge, so the two read as one shape. Drawn after the card so it paints over it.
+        let strip = div().absolute().top_0().left_0().right_0().pr_2().h(px(STRIP + 1.)).flex().items_end().gap_1().pl(px((if self.top_tabs { 86. } else { 120. } * p).max(WIN_R.get() + 30.)))
+            .children(navs_strip.map(|n| n.mb(px(2.))))
+            .child(div().id("strip-search").square(30.).mb(px(2.)).mr_1().flex_none().cursor_pointer().hover(|d| d.bg(ui::hover_strong()))
+                .child(icon("search", ui::muted()))
+                .on_click(cx.listener(|v, _, window, cx| { v.addr.update(cx, |a, cx| { a.focus(window, cx); a.select_all(window, cx); }); native::take_keys(native::content_view(window)); cx.notify(); })))
+            .children(strip_tabs.into_iter().map(|t| div().flex_1().min_w(px(56.)).max_w(px(240.)).flex().items_end().child(t.w_full())))
+            .child(div().id("strip-new").size(px(28.)).mb(px(3.)).flex_none().rounded(px(ui::R_SM)).flex().items_center().justify_center()
+                .hover(|d| d.bg(ui::hover_strong())).child(icon("plus", ui::muted()))
+                .on_click(cx.listener(|v, _, window, cx| v.new_tab(window, cx))))
+            // The rest of the bar moves the window.
+            .child(div().id("strip-drag").flex_1().h_full().on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move()))
+            .children(tools_strip.map(|t| t.mb(px(2.))));
         // Tabs on top: what the sidebar would list, as a row along the top of the page.
         let pill = |on: bool, d: Stateful<Div>| d.flex().flex_none().items_center().gap_2().px_3().h(px(30.)).rounded_full().text_sm().cursor_pointer()
             .when(on, |d| d.bg(ui::hover()).text_color(ui::text())).when(!on, |d| d.text_color(ui::muted()).hover(|d| d.bg(ui::hover())));
@@ -1762,23 +1801,34 @@ impl gpui_kit::Render for Maev {
                 let vk = match k.key.as_str() { "[" | "{" => 0xDB, "]" | "}" => 0xDD, "=" | "+" => 0xBB, "-" => 0xBD, s if s.len() == 1 => s.as_bytes()[0].to_ascii_uppercase() as i32, _ => return };
                 if let Some(sc) = shortcut_for(vk, k.modifiers.shift) { cx.stop_propagation(); v.shortcut(sc, window, cx); }
             }))
-            .bg(ui::wash())
+            .bg(if self.top_tabs { if ui::dark() { rgba(0x000000FF) } else { rgba(0xEDEEF0FF) } } else { ui::wash() })
             .relative()
             // Files dropped on Maev (not on a page, which takes its own drops): into the chat, or opened as tabs.
             .on_drop(cx.listener(|v, p: &ExternalPaths, window, cx| v.drop_files(p.paths(), window, cx)))
             .child(div().w(px(side)).h_full().flex_none().overflow_hidden().opacity(1. - p).child(sidebar))
             .child(div().flex_1().min_w_0().h_full().relative().flex().flex_col().child(
-                ui::bevel(div().flex().flex_col().flex_1().mt(px(if self.top_tabs { STRIP } else { INSET })).mr(px(INSET)).mb(px(INSET)).rounded(px(CARD_R.get())).bg(ui::surface()).overflow_hidden())
-                    .when(self.top_tabs, |d| d.mr(px(0.)).mb(px(0.)).rounded(px(WIN_R.get())).rounded_tr(px(0.))
-                        // Square where it meets the window's left edge, round where it meets the sidebar.
-                        .rounded_tl(px(WIN_R.get() * (side / SIDEBAR).min(1.))).border_r_0().border_b_0().when(side < 1., |d| d.border_l_0()))
-                    .child(toolbar)
-                    .when_some(nav, |d, n| d.child(n))
-                    .child(div().flex_1().min_h_0().w_full().flex().flex_col().opacity(pe).mt(px((1. - pe) * 18.))
+                {
+                    let content = div().flex_1().min_h_0().w_full().flex().flex_col().opacity(pe).mt(px((1. - pe) * 18.))
                         .child(if self.settings.is_some() { self.settings_page(cx).into_any_element() }
                         else if let Some(t) = self.task_here() { self.task_page(t, window, cx).into_any_element() }
                         else if let Some(k) = self.agent_tab() { self.agent_page(k, window, cx).into_any_element() }
-                        else if home { self.home_page(cx).into_any_element() } else { page.into_any_element() })),
+                        else if home { self.home_page(cx).into_any_element() } else { page.into_any_element() });
+                    if self.top_tabs {
+                        // Tabs on top: no toolbar; the page is a deep-cornered card set into the frame under the tab row.
+                        div().flex().flex_col().flex_1().mt(px(STRIP))
+                            .child({
+                                // The address row drops down (and back up) with the page under it.
+                                let k = self.motion.to("bar", 0, if bar { 1. } else { 0. }, motion::SLIDE);
+                                div().flex_none().h(px((TOOLBAR - INSET) * k)).overflow_hidden().opacity(k).when(k > 0.01, |d| d.child(toolbar))
+                            })
+                            .when_some(nav, |d, n| d.child(n))
+                            .child(div().flex_1().min_h_0().flex().flex_col().px(px(INSET)).pb(px(INSET)).child(content.rounded(px(14.)).bg(ui::surface()).overflow_hidden()))
+                            .into_any_element()
+                    } else {
+                        ui::bevel(div().flex().flex_col().flex_1().mt(px(INSET)).mr(px(INSET)).mb(px(INSET)).rounded(px(CARD_R.get())).bg(ui::surface()).overflow_hidden())
+                            .child(toolbar).when_some(nav, |d, n| d.child(n)).child(content).into_any_element()
+                    }
+                },
             ).when(self.top_tabs, |d| d.child(strip)))
             // Drag strip along the top of the sidebar (the window no longer moves by its background).
             .child(div().id("drag").absolute().left_0().top_0().w(px(side.max(76.))).h(px(40.))

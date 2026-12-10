@@ -183,6 +183,13 @@ pub fn set_hidden(view: *mut std::ffi::c_void, hidden: bool) {
 }
 
 /// Routes keyboard input to `view` (gpui's content view, or a web view).
+/// Whether gpui's view has the keyboard (not a page).
+pub fn gpui_has_keys(window: &gpui_kit::Window) -> bool {
+    let v = content_view(window) as *mut AnyObject;
+    if v.is_null() { return false; }
+    unsafe { let w: *mut AnyObject = msg_send![v, window]; !w.is_null() && { let r: *mut AnyObject = msg_send![w, firstResponder]; r == v } }
+}
+
 pub fn take_keys(view: *mut std::ffi::c_void) {
     if view.is_null() { return; }
     let view = view as *mut AnyObject;

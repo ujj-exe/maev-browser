@@ -767,7 +767,41 @@ define_class!(
         #[unsafe(method(download:didFailWithError:resumeData:))]
         fn fail(&self, dl: &WKDownload, _e: &NSError, _r: Option<&NSData>) { download_ended(dl, false) }
     }
+
+    impl Handler {
+        // Private UI delegate call (macOS 10.14+): WebKit's own Download Image / Download Linked File need a private
+        // download delegate Maev doesn't have, so they did nothing. They start a WKDownload instead.
+        #[unsafe(method(_webView:getContextMenuFromProposedMenu:forElement:userInfo:completionHandler:))]
+        fn context_menu(&self, wv: &WKWebView, menu: &NSMenu, el: &AnyObject, _info: *mut AnyObject, done: &block2::DynBlock<dyn Fn(*mut NSMenu)>) {
+            menu_downloads(wv, menu, el, self);
+            done.call((menu as *const NSMenu as *mut NSMenu,));
+        }
+        #[unsafe(method(maevDownload:))]
+        fn menu_download(&self, item: &NSMenuItem) {
+            let (Some(url), Some(wv)) = (unsafe { item.representedObject() }.and_then(|o| o.downcast::<NSURL>().ok()), MENU_WV.take()) else { return };
+            let done = RcBlock::new(|dl: std::ptr::NonNull<WKDownload>| HANDLER.with_borrow(|h| if let Some(h) = h { download_started(unsafe { dl.as_ref() }, h) }));
+            unsafe { wv.startDownloadUsingRequest_completionHandler(&NSURLRequest::requestWithURL(&url), &done) };
+        }
+    }
 );
+
+thread_local! { static MENU_WV: RefCell<Option<Retained<WKWebView>>> = const { RefCell::new(None) }; }
+
+fn menu_downloads(wv: &WKWebView, menu: &NSMenu, el: &AnyObject, h: &Handler) {
+    let hit: *mut AnyObject = if el.class().responds_to(sel!(hitTestResult)) { unsafe { msg_send![el, hitTestResult] } } else { std::ptr::null_mut() };
+    let Some(hit) = (unsafe { hit.as_ref() }) else { return };
+    for item in menu.itemArray().iter() {
+        let sel = match item.identifier().map(|i| i.to_string()).as_deref() {
+            Some("WKMenuItemIdentifierDownloadImage") => sel!(absoluteImageURL),
+            Some("WKMenuItemIdentifierDownloadLinkedFile") => sel!(absoluteLinkURL),
+            _ => continue,
+        };
+        let url: Option<Retained<NSURL>> = unsafe { msg_send![hit, performSelector: sel] };
+        let Some(url) = url else { continue };
+        unsafe { item.setTarget(Some(h)); item.setAction(Some(sel!(maevDownload:))); item.setRepresentedObject(Some(&url)); }
+        MENU_WV.set(Some(wv.retain()));
+    }
+}
 
 thread_local! {
     /// Camera/mic answers for this run, by "host kind".
