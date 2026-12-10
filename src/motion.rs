@@ -8,6 +8,8 @@ use std::{cell::{Cell, RefCell}, collections::HashMap, time::Instant};
 pub const PAGE: f32 = 0.5;
 pub const SLIDE: f32 = 0.42;
 pub const ENTER: f32 = 0.45;
+/// Small moves that follow a click (the open-tab shape).
+pub const FAST: f32 = 0.18;
 
 /// Ease-out quint: fast start, long soft landing (cubic-bezier(0.22, 1, 0.36, 1)-like).
 pub fn ease(t: f32) -> f32 { 1. - (1. - t.clamp(0., 1.)).powi(5) }

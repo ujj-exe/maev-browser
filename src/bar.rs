@@ -157,7 +157,7 @@ impl Render for Bar {
         let spin = svg().path("icons/loader-circle.svg").size_4().flex_none().text_color(rgb(ui::BLUE))
             .with_transformation(Transformation::rotate(radians((ms % 1000) as f32 / 1000. * std::f32::consts::TAU)));
         let icon = |name: &str, c: Rgba| svg().path(format!("icons/{name}.svg")).size_4().text_color(c);
-        let btn = |id: &'static str, strong: bool| div().id(id).px_3().h(px(30.)).rounded(px(8.)).flex().items_center().text_sm()
+        let btn = |id: &'static str, strong: bool| div().id(id).px_3().h(px(30.)).rounded(px(ui::R_SM)).flex().items_center().text_sm()
             .bg(if strong { ui::text() } else { ui::hover() }).text_color(if strong { ui::card() } else { ui::text() });
         let measured = self.measured.clone();
         let t2 = task.clone();
@@ -182,7 +182,7 @@ impl Render for Bar {
                 else if m.shift || m.platform { b.chord = false; }
             }))
             // The card animates its height; its contents sit at its bottom, so it opens upward like the window.
-            .child(div().relative().top(px(rise)).w_full().flex_none().rounded(px(20.)).overflow_hidden()
+            .child(div().relative().top(px(rise)).w_full().flex_none().rounded(px(ui::R_XL)).overflow_hidden()
                 .when(cur > 0., |d| d.h(px(cur)))
                 .map(|d| if glass { d.border_1().border_color(ui::hairline()) } else { d.bg(ui::card()).border_1().border_color(ui::hairline()).shadow_lg() })
                 // The glass pane follows the card.
@@ -209,7 +209,7 @@ impl Render for Bar {
                             .child(mark)
                             .child(div().flex_1().min_w_0().truncate().text_sm().text_color(ui::muted()).child(doing.unwrap_or_else(|| "Maev".into())))
                             .when(running, |d| d.child(stop)))
-                        .when_some(reply, |d, text| d.child(div().id("bar-reply").opacity(shown).px_5().pb_4().text_size(px(14.)).line_height(px(22.)).text_color(ui::text())
+                        .when_some(reply, |d, text| d.child(div().id("bar-reply").opacity(shown).px_5().pb_4().text_sm().line_height(px(22.)).text_color(ui::text())
                             // Whole lines only: long answers stop at 12 and scroll.
                             .max_h(px(22. * 12. + 16.)).overflow_y_scroll()
                             .child(gpui_kit::component::text::TextView::markdown("bar-md", text).style(md_style()))))

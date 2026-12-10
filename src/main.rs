@@ -10,6 +10,7 @@ mod motion;
 mod split;
 mod update;
 use split::{grid, grid_score};
+use ui::Square;
 mod native;
 mod orb;
 mod page;
@@ -741,11 +742,11 @@ impl Maev {
         if self.files.is_empty() { return None; }
         Some(div().w_full().max_w(px(760.)).flex().flex_wrap().gap_2().px_2().children(self.files.iter().enumerate().map(|(n, f)| {
             let name = f.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            div().id(("file", n)).flex().items_center().gap_1p5().pl_3().pr_1().h(px(28.)).rounded(px(8.)).bg(ui::card()).border_1().border_color(ui::hairline())
+            div().id(("file", n)).flex().items_center().gap_1p5().pl_3().pr_1().h(px(28.)).rounded(px(ui::R_SM)).bg(ui::card()).border_1().border_color(ui::hairline())
                 .text_sm().text_color(ui::text())
                 .child(gpui_kit::component::Icon::empty().path("icons/file.svg").size_3p5().text_color(ui::muted()))
                 .child(div().max_w(px(220.)).truncate().child(name))
-                .child(div().id(("unfile", n)).size(px(20.)).rounded(px(5.)).flex().items_center().justify_center().cursor_pointer().hover(|d| d.bg(ui::hover()))
+                .child(div().id(("unfile", n)).square(20.).cursor_pointer().hover(|d| d.bg(ui::hover()))
                     .child(gpui_kit::component::Icon::empty().path("icons/x.svg").size_3().text_color(ui::muted()))
                     .on_click(cx.listener(move |v, _, _, cx| { if n < v.files.len() { v.files.remove(n); } cx.notify(); })))
         })))
@@ -1241,6 +1242,27 @@ mod ui {
     pub fn press() -> Rgba { pick_a(0x0F172A12, 0xFFFFFF1F) }
     pub fn disabled() -> Rgba { pick_a(0x6E738066, 0x9A9DA666) }
     pub fn tile_hover() -> Rgba { pick(0xFAFAFB, 0x333438) }
+    /// Brand blue: live state, active toggles, the key that saves a login.
+    pub fn accent() -> Rgba { rgb(BLUE) }
+    pub fn accent_soft() -> Rgba { rgba(0x2F6BFF33) }
+    pub fn on_accent() -> Rgba { rgb(0xFFFFFF) }
+    /// Destructive actions and failed steps.
+    pub fn danger() -> Rgba { rgb(0xE5484D) }
+
+    // Corner radii: the only ones in the app. Inner radius = outer minus the padding between them.
+    pub const R_XS: f32 = 6.; // small square buttons, segments
+    pub const R_SM: f32 = 8.; // buttons, toolbar squares
+    pub const R_MD: f32 = 10.; // rows, tiles, inputs
+    pub const R_LG: f32 = 14.; // cards, menus, toasts
+    pub const R_XL: f32 = 20.; // bubbles, the prompt bar
+
+    /// A centred square of side `s` (icon buttons); small ones get the small radius.
+    pub trait Square: Styled + Sized {
+        fn square(self, s: f32) -> Self {
+            self.size(px(s)).rounded(px(if s < 28. { R_XS } else { R_SM })).flex().items_center().justify_center()
+        }
+    }
+    impl<E: Styled> Square for E {}
     thread_local! {
         static TAB_AT: std::cell::RefCell<Vec<Bounds<Pixels>>> = Default::default(); // top tabs' bounds, last layout
         static SLIDE: Cell<(Option<usize>, [f32; 4], [f32; 4], Option<std::time::Instant>)> = Cell::new((None, [0.; 4], [0.; 4], None));
@@ -1261,7 +1283,6 @@ mod ui {
     pub fn tab_slider(active: Option<usize>) -> impl IntoElement {
         const R: f32 = 10.; // flare
         const T: f32 = 10.; // top corners
-        const MS: f32 = 180.;
         // The card's top line (bevel's white at 18% / 90%) as it lands on surface(), made solid: a see-through
         // stroke doubles up where its segments overlap and reads brighter than the card's line.
         let line = rgb(if dark() { 0x47474A } else { 0xFEFEFE });
@@ -1271,8 +1292,8 @@ mod ui {
             let to = [f32::from(b.left()), f32::from(b.right()), f32::from(b.top()), f32::from(b.bottom())];
             let (was, from, old_to, start) = SLIDE.get();
             let lerp = |a: [f32; 4], c: [f32; 4], t: f32| [0, 1, 2, 3].map(|k| a[k] + (c[k] - a[k]) * t);
-            let ease = |t: f32| 1. - (1. - t).powi(3);
-            let at = |s: Option<std::time::Instant>| s.map_or(1., |s| (s.elapsed().as_secs_f32() * 1000. / MS).min(1.));
+            let ease = crate::motion::ease;
+            let at = |s: Option<std::time::Instant>| s.map_or(1., |s| (s.elapsed().as_secs_f32() / crate::motion::FAST).min(1.));
             // A new tab opened: slide from wherever the shape is now. Same tab: follow its layout.
             let (from, start) = match was {
                 Some(w) if w != i => (lerp(from, old_to, ease(at(start))), Some(std::time::Instant::now())),
@@ -1315,6 +1336,15 @@ mod ui {
                 BoxShadow { color: hsla(0.62, 0.3, if dark() { 0.02 } else { 0.2 }, a1), offset: point(px(0.), px(1.)), blur_radius: px(2.), spread_radius: px(0.), inset: false },
                 BoxShadow { color: hsla(0.62, 0.3, if dark() { 0.02 } else { 0.2 }, a2), offset: point(px(0.), px(4.)), blur_radius: px(12.), spread_radius: px(0.), inset: false },
             ])
+    }
+
+    /// One level above bevel, for things floating over the page (menus, popovers): same edges, deeper shadow.
+    pub fn overlay<E: Styled>(d: E) -> E {
+        let (a1, a2) = if dark() { (0.4, 0.55) } else { (0.08, 0.14) };
+        bevel(d).shadow(vec![
+            BoxShadow { color: hsla(0.62, 0.3, if dark() { 0.02 } else { 0.2 }, a1), offset: point(px(0.), px(2.)), blur_radius: px(4.), spread_radius: px(0.), inset: false },
+            BoxShadow { color: hsla(0.62, 0.3, if dark() { 0.02 } else { 0.2 }, a2), offset: point(px(0.), px(12.)), blur_radius: px(32.), spread_radius: px(-4.), inset: false },
+        ])
     }
 }
 
@@ -1366,7 +1396,7 @@ impl gpui_kit::Render for Maev {
         // Lucide icons bundled with gpui-kit, by file name.
         let icon = |name: &str, color: Rgba| Icon::empty().path(format!("icons/{name}.svg")).size_4().text_color(color);
         let label = |t: &'static str| div().px_3().pt_4().pb_1p5().text_sm().text_color(ui::muted()).child(t);
-        let row = || div().flex().items_center().gap_2p5().px_3().h(px(34.)).rounded(px(10.)).text_sm().text_color(ui::text());
+        let row = || div().flex().items_center().gap_2p5().px_3().h(px(34.)).rounded(px(ui::R_MD)).text_sm().text_color(ui::text());
         // Agent avatar: a glossy blob with two eyes, Aside-style.
         // Pinned site: opens in this tab if it's a new tab, otherwise in a new one.
         // Top sites only change with history: worked out again only when it does, not on every frame.
@@ -1379,7 +1409,7 @@ impl gpui_kit::Render for Maev {
             let pin = PINNED.iter().position(|p| p.0 == url);
             (i, url.clone(), pin.and_then(|k| self.favicons[k].clone()).or_else(|| self.icons.get(ic).cloned().flatten()))
         }).collect();
-        let tile = |(i, url, icon): (usize, String, Option<Arc<gpui_kit::Image>>)| ui::bevel(div().id(("tile", i)).flex_1().h(px(40.)).rounded(px(10.)).bg(ui::card()).flex().items_center().justify_center())
+        let tile = |(i, url, icon): (usize, String, Option<Arc<gpui_kit::Image>>)| ui::bevel(div().id(("tile", i)).flex_1().h(px(40.)).rounded(px(ui::R_MD)).bg(ui::card()).flex().items_center().justify_center())
             .hover(|d| d.bg(ui::tile_hover()))
             .when_some(icon, |d, i| d.child(img(i).size(px(18.))))
             .on_click(cx.listener(move |v, _, window, cx| {
@@ -1393,7 +1423,7 @@ impl gpui_kit::Render for Maev {
             row().id(("pinned", i)).group("pinned").hover(|d| d.bg(ui::hover()))
                 .child(match fav { Some(f) => img(f).size_4().into_any_element(), None => icon("globe", ui::muted()).into_any_element() })
                 .child(div().flex_1().truncate().child(title.clone()))
-                .child(div().id(("unpin", i)).size(px(20.)).rounded(px(5.)).flex().items_center().justify_center()
+                .child(div().id(("unpin", i)).square(20.)
                     .invisible().group_hover("pinned", |d| d.visible()).hover(|d| d.bg(ui::press()))
                     .child(Icon::empty().path("icons/x.svg").size_3p5().text_color(ui::muted()))
                     .on_click(cx.listener(move |v, _, _, cx| { cx.stop_propagation(); v.pins.remove(i); set_pref("pins", &serde_json::to_string(&v.pins).unwrap_or_default()); cx.notify(); })))
@@ -1423,7 +1453,7 @@ impl gpui_kit::Render for Maev {
                 else { row().id(("tab", i)).group("tab") };
             let r = r
                 .child(match (fresh, fav) {
-                    (true, _) if running => spin(rgb(ui::BLUE)).into_any_element(),
+                    (true, _) if running => spin(ui::accent()).into_any_element(),
                     (false, _) if loading => spin(ui::muted()).into_any_element(),
                     (true, Some(f)) if task.is_some() => img(f).size_4().into_any_element(),
                     (true, _) if task.is_some() => icon("sparkles", ui::muted()).into_any_element(),
@@ -1434,10 +1464,10 @@ impl gpui_kit::Render for Maev {
                 .child(div().flex_1().truncate().child(title.clone()))
                 .when(b.as_ref().is_some_and(|b| b.private()), |d| d.child(Icon::empty().path("icons/hat-glasses.svg").size_3p5().text_color(ui::muted())))
                 .when_some(b.as_ref().map(|b| self.info(Some(b))).filter(|p| p.audible || p.muted), |d, p| d
-                    .child(div().id(("mute", i)).size(px(20.)).rounded(px(5.)).flex().items_center().justify_center().hover(|d| d.bg(ui::press()))
+                    .child(div().id(("mute", i)).square(20.).hover(|d| d.bg(ui::press()))
                         .child(Icon::empty().path(if p.muted { "icons/volume-x.svg" } else { "icons/volume-2.svg" }).size_3p5().text_color(ui::muted()))
                         .on_click(cx.listener(move |v, _, _, cx| { cx.stop_propagation(); v.toggle_mute(i); cx.notify(); }))))
-                .child(div().id(("close", i)).size(px(20.)).rounded(px(5.)).flex().items_center().justify_center()
+                .child(div().id(("close", i)).square(20.)
                     .invisible().group_hover("tab", |d| d.visible()).hover(|d| d.bg(ui::press()))
                     .child(Icon::empty().path("icons/x.svg").size_3p5().text_color(ui::muted()))
                     .on_click(cx.listener(move |v, _, window, cx| { cx.stop_propagation(); v.close_tab(i, window, cx); })))
@@ -1451,7 +1481,7 @@ impl gpui_kit::Render for Maev {
             match (top, active) {
                 // On top, the open tab is part of the page card below it, as in Chrome and Safari.
                 (true, true) => r.h(px(34.)).text_color(ui::text()),
-                (true, false) => r.h(px(28.)).mb(px(3.)).rounded(px(8.)).text_color(ui::muted()).hover(|d| d.bg(ui::hover())),
+                (true, false) => r.h(px(28.)).mb(px(3.)).rounded(px(ui::R_SM)).text_color(ui::muted()).hover(|d| d.bg(ui::hover())),
                 (false, true) => ui::bevel(r.bg(ui::card())),
                 (false, false) => r.hover(|d| d.bg(ui::hover())),
             }
@@ -1479,24 +1509,24 @@ impl gpui_kit::Render for Maev {
                 .when(!pins.is_empty(), |d| d.child(label("Pinned")).children(pins))
                 .child(div().flex().items_center().pr_1()
                     .child(label("Agents").flex_1())
-                    .child(div().id("new-agent").mt_3().size(px(24.)).rounded(px(7.)).flex().items_center().justify_center()
+                    .child(div().id("new-agent").mt_3().square(24.)
                         .hover(|d| d.bg(ui::hover_strong())).child(icon("plus", ui::muted()))
                         .on_click(cx.listener(|v, _, window, cx| v.new_agent(window, cx)))))
                 .children(self.tasks.iter().enumerate().map(|(i, t)| {
                     let running = t.state().running;
                     let asking = self.del_ask == Some(i);
                     // Bigger than tab rows: an agent is a place you go back to.
-                    let r = div().id(("agent", i)).group("agent").flex().items_center().gap_3().px_2p5().h(px(44.)).rounded(px(12.)).text_base().text_color(ui::text())
+                    let r = div().id(("agent", i)).group("agent").flex().items_center().gap_3().px_2p5().h(px(44.)).rounded(px(ui::R_MD)).text_base().text_color(ui::text())
                         .child(img(orb::image(t.color)).size(px(26.)).flex_none())
                         .child(div().flex_1().truncate().child(if asking { format!("Delete {}?", t.title) } else { t.title.clone() }))
-                        .when(running && !asking, |d| { spinning = true; d.child(spin(rgb(ui::BLUE))) })
+                        .when(running && !asking, |d| { spinning = true; d.child(spin(ui::accent())) })
                         .when(asking, |d| d
-                            .child(div().id(("del-yes", i)).px_2().h(px(26.)).rounded(px(7.)).flex().items_center().text_sm().text_color(white()).bg(rgb(0xE5484D))
+                            .child(div().id(("del-yes", i)).px_2().h(px(26.)).rounded(px(ui::R_XS)).flex().items_center().text_sm().text_color(ui::on_accent()).bg(ui::danger())
                                 .child("Delete").on_click(cx.listener(move |v, _, window, cx| { cx.stop_propagation(); v.delete_agent(i, window, cx); })))
-                            .child(div().id(("del-no", i)).px_2().h(px(26.)).rounded(px(7.)).flex().items_center().text_sm().text_color(ui::muted()).hover(|d| d.bg(ui::hover_strong()))
+                            .child(div().id(("del-no", i)).px_2().h(px(26.)).rounded(px(ui::R_XS)).flex().items_center().text_sm().text_color(ui::muted()).hover(|d| d.bg(ui::hover_strong()))
                                 .child("Cancel").on_click(cx.listener(|v, _, _, cx| { cx.stop_propagation(); v.del_ask = None; cx.notify(); }))))
                         // Maev itself can't be deleted.
-                        .when(i > 0 && !asking && !running, |d| d.child(div().id(("del", i)).size(px(24.)).rounded(px(7.)).flex().items_center().justify_center()
+                        .when(i > 0 && !asking && !running, |d| d.child(div().id(("del", i)).square(24.)
                             .invisible().group_hover("agent", |d| d.visible()).hover(|d| d.bg(ui::press()))
                             .child(icon("trash", ui::muted()).size_3p5())
                             .on_click(cx.listener(move |v, _, _, cx| { cx.stop_propagation(); v.del_ask = Some(i); cx.notify(); }))))
@@ -1520,12 +1550,12 @@ impl gpui_kit::Render for Maev {
                 r.hover(|d| d.bg(ui::hover()))
             }
                 .child(icon("settings", ui::muted())).child(div().flex_1().child("Settings"))
-                .child(div().relative().flex().items_center().p(px(2.)).gap(px(2.)).rounded(px(8.)).bg(ui::hover())
+                .child(div().relative().flex().items_center().p(px(2.)).gap(px(2.)).rounded(px(ui::R_SM)).bg(ui::hover())
                     .child(ui::bevel(div().absolute().top(px(2.)).left(px(2. + self.motion.to("theme-pill", 0, if ui::dark() { 26. } else { 0. }, motion::SLIDE)))
-                        .size(px(24.)).rounded(px(6.)).bg(ui::card())))
+                        .size(px(24.)).rounded(px(ui::R_XS)).bg(ui::card())))
                     .children([("sun", false), ("moon", true)].map(|(name, dark)| {
                         let on = ui::dark() == dark;
-                        div().id(name).size(px(24.)).rounded(px(6.)).flex().items_center().justify_center()
+                        div().id(name).square(24.)
                             .child(icon(name, if on { ui::text() } else { ui::muted() }).size_3p5())
                             .on_click(cx.listener(move |v, _, window, cx| { cx.stop_propagation(); v.set_dark(dark, window, cx); }))
                     }))));
@@ -1533,7 +1563,7 @@ impl gpui_kit::Render for Maev {
         // Nav button: dimmed and inert when it can't act (e.g. no history to go back to).
         let nav = |name: &'static str, enabled: bool, act: fn(&web::Tab)| {
             let name = name;
-            let d = div().id(name).size(px(30.)).rounded(px(8.)).flex().items_center().justify_center()
+            let d = div().id(name).square(30.)
                 .child(icon(name, if enabled { ui::muted() } else { ui::disabled() }));
             if enabled {
                 d.hover(|d| d.bg(ui::hover_strong()))
@@ -1546,7 +1576,7 @@ impl gpui_kit::Render for Maev {
         let strip = div().absolute().top_0().left_0().right_0().pr_2().h(px(STRIP + 1.)).flex().items_end().gap_1().pl(px((if self.top_tabs { 86. } else { 120. } * p).max(WIN_R.get() + 30.)))
             .child(ui::tab_slider(Some(self.active).filter(|_| self.chat.is_none())))
             .children(strip_tabs.into_iter().map(|t| div().flex_1().min_w(px(56.)).max_w(px(240.)).flex().items_end().child(t.w_full())))
-            .child(div().id("strip-new").size(px(28.)).mb(px(3.)).flex_none().rounded(px(8.)).flex().items_center().justify_center()
+            .child(div().id("strip-new").size(px(28.)).mb(px(3.)).flex_none().rounded(px(ui::R_SM)).flex().items_center().justify_center()
                 .hover(|d| d.bg(ui::hover_strong())).child(icon("plus", ui::muted()))
                 .on_click(cx.listener(|v, _, window, cx| v.new_tab(window, cx))))
             // The rest of the bar moves the window.
@@ -1560,15 +1590,15 @@ impl gpui_kit::Render for Maev {
                 .child(icon("search", ui::muted()))
                 .child(if self.settings.is_some() { div().flex_1().text_color(ui::muted()).child("Settings").into_any_element() }
                     else { div().flex_1().child(Input::new(&self.addr).appearance(false)).into_any_element() }))
-            .when(self.finding && live, |d| d.child(div().id("find").w(px(240.)).h(px(30.)).pl_2p5().pr_1().rounded(px(8.)).bg(ui::hover())
+            .when(self.finding && live, |d| d.child(div().id("find").w(px(240.)).h(px(30.)).pl_2p5().pr_1().rounded(px(ui::R_SM)).bg(ui::hover())
                 .flex().items_center().gap_1p5().text_sm().text_color(ui::text())
                 .capture_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| if e.keystroke.key == "escape" { cx.stop_propagation(); v.close_find(window, cx) }))
                 .child(div().flex_1().child(Input::new(&self.find).appearance(false)))
                 .when(!web::found(), |d| d.child(div().flex_none().text_xs().text_color(ui::muted()).child("No matches")))
-                .child(div().id("find-x").size(px(22.)).flex_none().rounded(px(6.)).flex().items_center().justify_center()
+                .child(div().id("find-x").flex_none().square(22.)
                     .hover(|d| d.bg(ui::hover_strong())).child(icon("x", ui::muted()))
                     .on_click(cx.listener(|v, _, window, cx| v.close_find(window, cx))))))
-            .child(div().size(px(30.)).flex().items_center().justify_center().child(icon("shield-check", rgb(ui::BLUE))))
+            .child(div().size(px(30.)).flex().items_center().justify_center().child(icon("shield-check", ui::accent())))
             .when_some(self.agent_tab().filter(|_| self.chat.is_none() && self.settings.is_none()), |d, k| {
                 let t = self.tasks[k].clone();
                 let running = t.state().running;
@@ -1580,8 +1610,8 @@ impl gpui_kit::Render for Maev {
             })
             .when_some(self.save_offer.as_ref().filter(|o| live && Some(o.0) == self.page_browser().map(|b| b.identifier()) && o.4.elapsed() < Duration::from_secs(180)).map(|o| domain(&o.1).to_string()), |d, site| d
                 .child(div().id("save-login").h(px(30.)).pl_2().pr_1().rounded_full().bg(ui::hover()).flex().items_center().gap_1p5().text_sm().text_color(ui::text())
-                    .child(icon("key-round", rgb(ui::BLUE)))
-                    .child(div().id("save-login-yes").cursor_pointer().hover(|d| d.text_color(rgb(ui::BLUE))).child(format!("Save login for {site}"))
+                    .child(icon("key-round", ui::accent()))
+                    .child(div().id("save-login-yes").cursor_pointer().hover(|d| d.text_color(ui::accent())).child(format!("Save login for {site}"))
                         .on_click(cx.listener(|v, _, _, cx| v.save_login(cx))))
                     .child(div().id("save-login-no").size(px(22.)).rounded_full().flex().items_center().justify_center().cursor_pointer()
                         .hover(|d| d.bg(ui::hover_strong())).child(icon("x", ui::muted()))
@@ -1593,24 +1623,24 @@ impl gpui_kit::Render for Maev {
                 let users: Vec<&str> = self.vault_has.iter().flatten().filter(|(s, _)| vault::same_site(s, &o)).map(|(_, u)| u.as_str()).collect();
                 let label = match users[..] { [u] if !u.is_empty() => format!("Sign in as {u}"), _ => "Sign in from vault".into() };
                 d.child(div().id("sign-in").h(px(30.)).pl_2().pr_3().rounded_full().bg(ui::hover()).flex().items_center().gap_1p5().text_sm().text_color(ui::text())
-                    .cursor_pointer().hover(|d| d.bg(ui::hover_strong())).child(icon("key-round", rgb(ui::BLUE))).child(label)
+                    .cursor_pointer().hover(|d| d.bg(ui::hover_strong())).child(icon("key-round", ui::accent())).child(label)
                     .on_click(cx.listener(|v, e: &ClickEvent, window, cx| v.sign_in(e.position(), window, cx))))
             })
             .when_some(self.page_browser().map(|b| b.zoom_level()).filter(|z| live && (z - 1.).abs() > 0.01), |d, z| d
-                .child(div().id("zoom").h(px(26.)).px_2().rounded(px(8.)).bg(ui::hover()).flex().items_center().text_xs().text_color(ui::text())
+                .child(div().id("zoom").h(px(26.)).px_2().rounded(px(ui::R_SM)).bg(ui::hover()).flex().items_center().text_xs().text_color(ui::text())
                     .cursor_pointer().hover(|d| d.bg(ui::hover_strong())).child(format!("{:.0}%", z * 100.))
                     .on_click(cx.listener(|v, _, _, cx| { if let Some(b) = v.page_browser() { b.zoom(0); } cx.notify(); }))))
             .when(live && cur.url.starts_with("http"), |d| {
                 let pinned = self.pins.iter().any(|p| p.0 == cur.url);
-                d.child(div().id("pin").size(px(30.)).rounded(px(8.)).flex().items_center().justify_center().cursor_pointer()
+                d.child(div().id("pin").square(30.).cursor_pointer()
                     .hover(|d| d.bg(ui::hover_strong()))
-                    .child(icon(if pinned { "pin-off" } else { "pin" }, if pinned { rgb(ui::BLUE) } else { ui::muted() }))
+                    .child(icon(if pinned { "pin-off" } else { "pin" }, if pinned { ui::accent() } else { ui::muted() }))
                     .on_click(cx.listener(|v, _, _, cx| v.toggle_pin(cx))))
             })
             .when_some(self.downloads_button(cx), |d, b| d.child(b))
-            .when(self.split.len() > 1, |d| d.child(div().id("unsplit").size(px(30.)).rounded(px(8.)).flex().items_center().justify_center().cursor_pointer()
+            .when(self.split.len() > 1, |d| d.child(div().id("unsplit").square(30.).cursor_pointer()
                 .hover(|d| d.bg(ui::hover_strong())).bg(ui::hover())
-                .child(icon(if self.split.len() > 2 { "columns-3" } else { "columns-2" }, rgb(ui::BLUE)))
+                .child(icon(if self.split.len() > 2 { "columns-3" } else { "columns-2" }, ui::accent()))
                 .on_click(cx.listener(|v, _, window, cx| { v.split.clear(); v.sync_size(window); cx.notify(); }))))
             // A newer Maev is on GitHub: click to rebuild in the background, then again to restart into it.
             .when(self.update_seen != update::NONE, |d| {
@@ -1620,23 +1650,23 @@ impl gpui_kit::Render for Maev {
                     update::READY => ("Restart", "rotate-cw"),
                     _ => ("Update failed, retry", "circle-arrow-down"),
                 };
-                d.child(div().id("update").h(px(30.)).px_2().gap_1().rounded(px(8.)).flex().items_center().text_sm().cursor_pointer()
-                    .text_color(rgb(ui::BLUE)).hover(|d| d.bg(ui::hover_strong()))
-                    .child(icon(glyph, rgb(ui::BLUE))).child(label)
+                d.child(div().id("update").h(px(30.)).px_2().gap_1().rounded(px(ui::R_SM)).flex().items_center().text_sm().cursor_pointer()
+                    .text_color(ui::accent()).hover(|d| d.bg(ui::hover_strong()))
+                    .child(icon(glyph, ui::accent())).child(label)
                     .on_click(cx.listener(|v, _, _, cx| match v.update_seen {
                         update::READY => { update::restart(); cx.quit(); }
                         update::INSTALLING => {}
                         _ => update::install(),
                     })))
             })
-            .child(div().id("vault").size(px(30.)).rounded(px(8.)).flex().items_center().justify_center().cursor_pointer()
+            .child(div().id("vault").square(30.).cursor_pointer()
                 .hover(|d| d.bg(ui::hover_strong())).when(self.settings == Some(VAULT), |d| d.bg(ui::hover()))
-                .child(icon("key-round", if self.settings == Some(VAULT) { rgb(ui::BLUE) } else { ui::muted() }))
+                .child(icon("key-round", if self.settings == Some(VAULT) { ui::accent() } else { ui::muted() }))
                 .on_click(cx.listener(|v, _, window, cx| v.open_vault(window, cx))))
             // Tabs on top has no sidebar: this opens (and closes) the agent chat instead.
             .when(self.top_tabs, |d| {
                 let logo = match self.tasks.get(self.last_chat) { Some(t) => img(orb::image(t.color)), None => img(orb::flat(0x8E8E93)) };
-                d.child(div().id("maev-chat").size(px(30.)).rounded(px(8.)).flex().items_center().justify_center().cursor_pointer()
+                d.child(div().id("maev-chat").square(30.).cursor_pointer()
                     .hover(|d| d.bg(ui::hover_strong())).when(self.chat.is_some(), |d| d.bg(ui::hover()))
                     .child(logo.size(px(20.)))
                     .on_click(cx.listener(|v, _, window, cx| {
@@ -1645,11 +1675,11 @@ impl gpui_kit::Render for Maev {
                         else { v.open_task(v.last_chat.min(v.tasks.len() - 1), window, cx); }
                     })))
                 // No sidebar switch here: one button flips light and dark.
-                .child(div().id("theme-toggle").size(px(30.)).rounded(px(8.)).flex().items_center().justify_center().cursor_pointer()
+                .child(div().id("theme-toggle").square(30.).cursor_pointer()
                     .hover(|d| d.bg(ui::hover_strong()))
                     .child(icon(if ui::dark() { "sun" } else { "moon" }, ui::muted()))
                     .on_click(cx.listener(|v, _, window, cx| v.set_dark(!ui::dark(), window, cx))))
-                .child(div().id("open-settings").size(px(30.)).rounded(px(8.)).flex().items_center().justify_center().cursor_pointer()
+                .child(div().id("open-settings").square(30.).cursor_pointer()
                     .hover(|d| d.bg(ui::hover_strong())).when(self.settings.is_some() && self.settings != Some(VAULT), |d| d.bg(ui::hover()))
                     .child(icon("settings", if self.settings.is_some() && self.settings != Some(VAULT) { ui::text() } else { ui::muted() }))
                     .on_click(cx.listener(|v, _, window, cx| {
@@ -1674,7 +1704,7 @@ impl gpui_kit::Render for Maev {
                     .children(self.tasks.iter().enumerate().map(|(i, t)| pill(i == c, div().id(("top-agent", i)))
                         .child(img(orb::image(t.color)).size(px(18.)))
                         .child(t.title.clone())
-                        .when(t.state().running, |d| d.child(spin(rgb(ui::BLUE))))
+                        .when(t.state().running, |d| d.child(spin(ui::accent())))
                         .on_click(cx.listener(move |v, _, window, cx| v.open_task(i, window, cx)))))
                     .child(pill(false, div().id("top-new-agent")).child(icon("plus", ui::muted())).child("New agent")
                         .on_click(cx.listener(|v, _, window, cx| v.new_agent(window, cx))))
@@ -1696,8 +1726,8 @@ impl gpui_kit::Render for Maev {
         let page = match cols.iter().position(|c| c.is_none()) {
             Some(k) => {
                 let (x, y, cw, ch) = grid(cols.len(), w as f32, h as f32)[k];
-                page.child(div().absolute().left(px(x)).top(px(y)).w(px(cw)).h(px(ch)).rounded(px(10.))
-                    .border_2().border_color(rgb(ui::BLUE)).bg(ui::hover()).flex().items_center().justify_center()
+                page.child(div().absolute().left(px(x)).top(px(y)).w(px(cw)).h(px(ch)).rounded(px(ui::R_MD))
+                    .border_2().border_color(ui::accent()).bg(ui::hover()).flex().items_center().justify_center()
                     .text_sm().text_color(ui::muted()).child("Drop to open here"))
             }
             None => page,
@@ -1745,7 +1775,7 @@ impl gpui_kit::Render for Maev {
             // Drag strip along the top of the sidebar (the window no longer moves by its background).
             .child(div().id("drag").absolute().left_0().top_0().w(px(side.max(76.))).h(px(40.))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move()))
-            .when(!self.top_tabs, |d| d.child(div().id("toggle-sidebar").absolute().left(px(78. + (SIDEBAR - 36. - 78.) * (1. - p))).top(px(17.)).size(px(28.)).rounded(px(7.))
+            .when(!self.top_tabs, |d| d.child(div().id("toggle-sidebar").absolute().left(px(78. + (SIDEBAR - 36. - 78.) * (1. - p))).top(px(17.)).size(px(28.)).rounded(px(ui::R_SM))
                 .flex().items_center().justify_center().hover(|d| d.bg(ui::hover_strong()))
                 .child(icon("panel-left", ui::muted()))
                 .on_click(cx.listener(|v, _, _, cx| {
@@ -1772,19 +1802,19 @@ impl Maev {
         let open = self.settings.unwrap_or(0);
         // Segmented choice, styled like the sidebar's sun/moon switch.
         // Segmented choice: fixed-width segments over one pill that slides to the chosen one.
-        let seg = |id: &'static str, i: usize, label: &'static str, on: bool, w: f32| div().id((id, i)).w(px(w)).h(px(26.)).rounded(px(6.))
+        let seg = |id: &'static str, i: usize, label: &'static str, on: bool, w: f32| div().id((id, i)).w(px(w)).h(px(26.)).rounded(px(ui::R_XS))
             .flex().items_center().justify_center().text_sm().text_color(if on { ui::text() } else { ui::muted() }).child(label)
             .when(!on, |d| d.hover(|d| d.text_color(ui::text())));
-        let group = |key: &'static str, on: usize, w: f32| div().relative().flex().items_center().p(px(2.)).gap(px(2.)).rounded(px(8.)).bg(ui::hover())
+        let group = |key: &'static str, on: usize, w: f32| div().relative().flex().items_center().p(px(2.)).gap(px(2.)).rounded(px(ui::R_SM)).bg(ui::hover())
             .child(ui::bevel(div().absolute().top(px(2.)).left(px(2. + self.motion.to(key, 0, on as f32 * (w + 2.), motion::SLIDE)))
-                .w(px(w)).h(px(26.)).rounded(px(6.)).bg(ui::card())));
+                .w(px(w)).h(px(26.)).rounded(px(ui::R_XS)).bg(ui::card())));
         let setting = |title: &'static str, desc: &'static str| div().flex().items_center().gap_6().px_5().py_4()
             .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
                 .child(div().text_sm().text_color(ui::text()).child(title))
                 .child(div().text_xs().text_color(ui::muted()).child(desc)));
         let line = || div().h(px(1.)).bg(ui::hairline());
-        let card = || ui::bevel(div().flex().flex_col().rounded(px(14.)).bg(ui::card()));
-        let button = |id: (&'static str, usize), label: &'static str| ui::bevel(div().id(id).flex_none().px_3().h(px(28.)).rounded(px(8.)).bg(ui::card())
+        let card = || ui::bevel(div().flex().flex_col().rounded(px(ui::R_LG)).bg(ui::card()));
+        let button = |id: (&'static str, usize), label: &'static str| ui::bevel(div().id(id).flex_none().px_3().h(px(28.)).rounded(px(ui::R_SM)).bg(ui::card())
             .flex().items_center().text_sm().text_color(ui::text()).child(label)).hover(|d| d.bg(ui::tile_hover()));
             // Import sign-ins from Chrome / Brave (every profile).
             let have: Vec<import::Browser> = [import::Browser::Chrome, import::Browser::Brave].into_iter().filter(|b| b.installed()).collect();
@@ -1856,14 +1886,14 @@ impl Maev {
                         let url = v.url.clone();
                         let title = if v.title.is_empty() { v.url.clone() } else { v.title.clone() };
                         let fav = self.icons.get(&v.icon).cloned().flatten();
-                        div().id(("visit", i)).group("visit").flex().items_center().gap_3().px_3().h(px(42.)).rounded(px(10.))
+                        div().id(("visit", i)).group("visit").flex().items_center().gap_3().px_3().h(px(42.)).rounded(px(ui::R_MD))
                             .hover(|d| d.bg(ui::hover()))
                             .child(match fav { Some(f) => img(f).size_4().into_any_element(), None => icon("globe", ui::muted()).into_any_element() })
                             .child(div().flex_1().min_w_0().flex().items_center().gap_2()
                                 .child(div().truncate().text_sm().text_color(ui::text()).child(title))
                                 .child(div().flex_none().text_xs().text_color(ui::muted()).child(domain(&v.url).to_string())))
                             .child(div().flex_none().text_xs().text_color(ui::muted()).child(ago(v.time)))
-                            .child(div().id(("forget", i)).size(px(22.)).rounded(px(6.)).flex().items_center().justify_center()
+                            .child(div().id(("forget", i)).square(22.)
                                 .invisible().group_hover("visit", |d| d.visible()).hover(|d| d.bg(ui::press()))
                                 .child(icon("x", ui::muted()).size_3p5())
                                 .on_click(cx.listener(move |v, _, _, cx| { cx.stop_propagation(); v.history.remove(i); save_history(&v.history); cx.notify(); })))
@@ -1871,7 +1901,7 @@ impl Maev {
                     }).collect();
                 let empty = rows.is_empty();
                 div().flex().flex_col().gap_4()
-                    .child(ui::bevel(div().h(px(40.)).rounded(px(10.)).bg(ui::card()).flex().items_center().gap_2().px_3()
+                    .child(ui::bevel(div().h(px(40.)).rounded(px(ui::R_MD)).bg(ui::card()).flex().items_center().gap_2().px_3()
                         .child(icon("search", ui::muted()))
                         .child(div().flex_1().text_sm().child(Input::new(&self.hist_q).appearance(false)))))
                     .child(if empty {
@@ -1898,7 +1928,7 @@ impl Maev {
                         .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
                             .child(div().truncate().text_sm().text_color(ui::text()).child(d.name.clone()))
                             .when(!d.done && !d.canceled && d.total > 0, |c| c.child(div().h(px(4.)).rounded_full().bg(ui::hover())
-                                .child(div().h_full().rounded_full().bg(rgb(ui::BLUE)).w(relative(d.received as f32 / d.total as f32)))))
+                                .child(div().h_full().rounded_full().bg(ui::accent()).w(relative(d.received as f32 / d.total as f32)))))
                             .child(div().text_xs().text_color(ui::muted()).child(status)))
                         .when(d.done, |c| c.child(button(("reveal", d.id as usize), "Show in Finder")
                             .on_click(move |_, _, _| { let _ = std::process::Command::new("open").arg("-R").arg(&path).spawn(); })))
@@ -1928,13 +1958,13 @@ impl Maev {
                     2 => {
                         let rows: Vec<_> = self.vault_items.iter().enumerate().map(|(i, (name, origin, user))| {
                             let name = name.clone();
-                            div().id(("entry", i)).group("entry").flex().items_center().gap_3().px_3().h(px(48.)).rounded(px(10.)).hover(|d| d.bg(ui::hover()))
+                            div().id(("entry", i)).group("entry").flex().items_center().gap_3().px_3().h(px(48.)).rounded(px(ui::R_MD)).hover(|d| d.bg(ui::hover()))
                                 .child(Icon::empty().path("icons/key-round.svg").size_4().text_color(ui::muted()))
                                 .child(div().flex_1().min_w_0().flex().flex_col()
                                     .child(div().truncate().text_sm().text_color(ui::text()).child(origin.split("://").nth(1).unwrap_or(origin).to_string()))
                                     .child(div().truncate().text_xs().text_color(ui::muted()).child(if user.is_empty() { "No username".to_string() } else { user.clone() })))
                                 .child(div().text_xs().text_color(ui::muted()).child("••••••••"))
-                                .child(div().id(("entry-del", i)).size(px(24.)).rounded(px(6.)).flex().items_center().justify_center()
+                                .child(div().id(("entry-del", i)).square(24.)
                                     .invisible().group_hover("entry", |d| d.visible()).hover(|d| d.bg(ui::press()))
                                     .child(Icon::empty().path("icons/trash.svg").size_3p5().text_color(ui::muted()))
                                     .on_click(cx.listener(move |v, _, _, cx| {
@@ -1946,7 +1976,7 @@ impl Maev {
                         let new = !self.vault_made;
                         let field = |label: &'static str, k: usize| div().flex().flex_col().gap_1p5()
                             .child(div().text_xs().text_color(ui::muted()).child(label))
-                            .child(ui::bevel(div().h(px(36.)).rounded(px(9.)).bg(ui::hover()).flex().items_center().px_3().text_sm()
+                            .child(ui::bevel(div().h(px(36.)).rounded(px(ui::R_MD)).bg(ui::hover()).flex().items_center().px_3().text_sm()
                                 .child(div().flex_1().child(Input::new(&self.vin[k]).appearance(false)))));
                         div().flex().flex_col().gap_4()
                             .child(div().text_sm().text_color(ui::muted())
@@ -2096,7 +2126,7 @@ impl Maev {
     /// On/off switch with a sliding knob; the caller adds its on_click.
     fn switch(&self, id: &'static str, on: bool) -> Stateful<Div> {
         div().id(id).relative().w(px(36.)).h(px(20.)).rounded_full().bg(ui::press())
-            .child(div().absolute().size_full().rounded_full().bg(rgb(ui::BLUE)).opacity(self.motion.to(id, 1, on as u8 as f32, motion::SLIDE)))
+            .child(div().absolute().size_full().rounded_full().bg(ui::accent()).opacity(self.motion.to(id, 1, on as u8 as f32, motion::SLIDE)))
             .child(ui::bevel(div().absolute().top(px(2.)).left(px(2. + self.motion.to(id, 0, if on { 16. } else { 0. }, motion::SLIDE)))
                 .size(px(16.)).rounded_full().bg(rgb(0xFFFFFF))))
     }
@@ -2107,15 +2137,15 @@ impl Maev {
         use gpui_kit::component::Icon;
         let icon = |name: &str, c: Rgba| Icon::empty().path(format!("icons/{name}.svg")).size_4().text_color(c);
         let (name, _, openai, _) = MODELS[self.model];
-        let chip = |id: &'static str, open: bool| div().id(id).flex().items_center().gap_1p5().px_2().h(px(30.)).rounded(px(8.)).text_sm()
+        let chip = |id: &'static str, open: bool| div().id(id).flex().items_center().gap_1p5().px_2().h(px(30.)).rounded(px(ui::R_SM)).text_sm()
             .text_color(if open { ui::text() } else { ui::muted() }).hover(|d| d.bg(ui::hover()).text_color(ui::text())).when(open, |d| d.bg(ui::hover()));
         let e = self.motion.to("menu", 0, (self.menu > 0) as u8 as f32, motion::SLIDE * 0.7);
-        let item = |id: (&'static str, usize), _on: bool, ok: bool| div().id(id).flex().items_center().gap_2p5().px_3().h(px(36.)).rounded(px(8.)).text_sm()
+        let item = |id: (&'static str, usize), _on: bool, ok: bool| div().id(id).flex().items_center().gap_2p5().px_3().h(px(36.)).rounded(px(ui::R_SM)).text_sm()
             .text_color(if ok { ui::text() } else { ui::muted() }).when(ok, |d| d.cursor_pointer().hover(|d| d.bg(ui::hover())));
         let menu = (self.menu > 0).then(|| {
             let efforts = || EFFORTS.iter().enumerate().map(|(i, (n, _))| item(("effort", i), i == self.effort, true)
                 .child(div().flex_1().child(*n))
-                .when(i == self.effort, |d| d.child(icon("check", rgb(ui::BLUE))))
+                .when(i == self.effort, |d| d.child(icon("check", ui::accent())))
                 .on_click(cx.listener(move |v, _, _, cx| v.pick(None, Some(i), cx)))
                 .into_any_element());
             let mut list: Vec<AnyElement> = if self.menu == 1 {
@@ -2123,7 +2153,7 @@ impl Maev {
                     .child(img(orb::brand(*oa, ui::dark())).size_4().flex_none().opacity(if *ok { 1. } else { 0.5 }))
                     .child(div().flex_1().child(*n))
                     .when(!ok, |d| d.child(div().text_xs().text_color(ui::muted()).child("Soon")))
-                    .when(i == self.model, |d| d.child(icon("check", rgb(ui::BLUE))))
+                    .when(i == self.model, |d| d.child(icon("check", ui::accent())))
                     .when(*ok, |d| d.on_click(cx.listener(move |v, _, _, cx| v.pick(Some(i), None, cx))))
                     .into_any_element()).collect()
             } else { efforts().collect() };
@@ -2133,7 +2163,7 @@ impl Maev {
                 list.extend(efforts());
             }
             let left = if self.menu == 1 { 0. } else { 140. };
-            deferred(ui::bevel(div().id("picker-menu").absolute().when(!up, |d| d.left(px(left))).when(up, |d| d.right_0()).w(px(220.)).p_1().rounded(px(12.)).bg(ui::card()).flex().flex_col()
+            deferred(ui::overlay(div().id("picker-menu").absolute().when(!up, |d| d.left(px(left))).when(up, |d| d.right_0()).w(px(220.)).p_1().rounded(px(ui::R_LG)).bg(ui::card()).flex().flex_col()
                 .opacity(e).when(up, |d| d.bottom(px(38. + (1. - e) * -8.))).when(!up, |d| d.top(px(38. + (1. - e) * -8.)))
                 .occlude().children(list)
                 .on_mouse_down_out(cx.listener(|v, _, _, cx| { v.menu = 0; v.menu_shut = Some(Instant::now()); cx.notify(); })))).with_priority(1)
@@ -2151,9 +2181,9 @@ impl Maev {
     fn downloads_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let busy = DOWNLOADS.with_borrow(|d| { if d.is_empty() { None } else { Some(d.iter().any(|d| !d.done && !d.canceled)) } })?;
         use gpui_kit::component::Icon;
-        Some(div().id("downloads").size(px(30.)).rounded(px(8.)).flex().items_center().justify_center().cursor_pointer()
+        Some(div().id("downloads").square(30.).cursor_pointer()
             .hover(|d| d.bg(ui::hover_strong())).when(self.dl_open, |d| d.bg(ui::hover()))
-            .child(Icon::empty().path("icons/download.svg").size_4().text_color(if busy { rgb(ui::BLUE) } else { ui::muted() }))
+            .child(Icon::empty().path("icons/download.svg").size_4().text_color(if busy { ui::accent() } else { ui::muted() }))
             .on_click(cx.listener(|v, _, window, cx| v.open_downloads(window, cx))))
     }
 
@@ -2337,9 +2367,9 @@ impl Maev {
             let (id, task) = (t.id, t.task);
             let shrink = if self.toasts.open { 0. } else { depth as f32 * 8. };
             ui::bevel(div().id(("toast", id)).absolute().left(px(shrink)).right(px(shrink)).top(px(t.y.pos.max(0.))).h(px(blocks::TOAST_H))
-                .rounded(px(12.)).bg(ui::card()).px_3().flex().items_center().gap_3().cursor_pointer()
+                .rounded(px(ui::R_LG)).bg(ui::card()).px_3().flex().items_center().gap_3().cursor_pointer()
                 .opacity(if self.toasts.open || depth == 0 { 1. } else { 0.6 }))
-                .child(Icon::empty().path(format!("icons/{}.svg", t.icon)).size_4().text_color(rgb(ui::BLUE)))
+                .child(Icon::empty().path(format!("icons/{}.svg", t.icon)).size_4().text_color(ui::accent()))
                 .child(div().flex_1().min_w_0().flex().flex_col()
                     .child(div().text_sm().text_color(ui::text()).truncate().child(t.title.clone()))
                     .child(div().text_xs().text_color(ui::muted()).truncate().child(t.body.clone())))
@@ -2390,7 +2420,7 @@ impl Maev {
             runner::Step::User(t) => {
                 let e = ease(self.born.get(&(tid, k)), motion::ENTER * 1.3, &mut anim);
                 div().flex().justify_end().opacity(e).mt(px((1. - e) * 90.))
-                    .child(div().max_w(px(560.)).px_4().py_2().rounded(px(18.)).bg(ui::hover_strong()).text_base().text_color(ui::text()).child(t.clone()))
+                    .child(div().max_w(px(560.)).px_4().py_2().rounded(px(ui::R_XL)).bg(ui::hover_strong()).text_base().text_color(ui::text()).child(t.clone()))
                     .into_any_element()
             }
             runner::Step::Text(t) if narration[k] => {
@@ -2403,7 +2433,7 @@ impl Maev {
                 let shown = self.reveal.entry((tid, k)).or_insert(if self.born.contains_key(&(tid, k)) { 0. } else { len });
                 if *shown < len { *shown = (*shown + self.dt * (90f32).max((len - *shown) * 5.)).min(len); anim = true; }
                 let text: String = t.chars().take(*shown as usize).collect();
-                enter(div(), ease(self.born.get(&(tid, k)), motion::ENTER, &mut anim)).text_size(px(14.5)).line_height(px(23.)).text_color(ui::text())
+                enter(div(), ease(self.born.get(&(tid, k)), motion::ENTER, &mut anim)).text_sm().line_height(px(23.)).text_color(ui::text())
                     .child(gpui_kit::component::text::TextView::markdown(("md", tid * 100_000 + k), text).style(md_style())).into_any_element()
             }
             runner::Step::Tool { icon: ic, label, items, done, error, kind, .. } => {
@@ -2445,23 +2475,23 @@ impl Maev {
                     // Timeline rail: the step's icon, and the line down to the next step.
                     .child(div().w(px(22.)).flex_none().flex().flex_col().items_center()
                         .child(div().h(px(32.)).flex().items_center()
-                            .child(if !done { spin(ui::muted()).into_any_element() } else { icon(mark, if *error { rgb(0xE5484D) } else { ui::muted() }).size(px(18.)).into_any_element() }))
+                            .child(if !done { spin(ui::muted()).into_any_element() } else { icon(mark, if *error { ui::danger() } else { ui::muted() }).size(px(18.)).into_any_element() }))
                         .when(joins[k], |d| d.child(div().flex_1().w_full().flex().justify_center()
                             .child(div().w(px(1.5)).h(relative(line)).rounded_full().bg(ui::hairline())))))
                     .child(div().flex_1().min_w_0().flex().flex_col().gap_2().pb(px(if joins[k] { 10. } else { 4. }))
                         .child(div().id(("step", k)).h(px(32.)).flex().items_center().gap_2().text_base()
                             // Long labels (a remembered fact, a long URL) end in "…" instead of running off the window.
                             .child(div().min_w_0().truncate().text_color(if *done { ui::muted() } else { ui::text() }).child(head))
-                            .when(!tail.is_empty(), |d| d.child(div().min_w_0().truncate().text_color(rgb(ui::BLUE)).child(tail)))
+                            .when(!tail.is_empty(), |d| d.child(div().min_w_0().truncate().text_color(ui::accent()).child(tail)))
                             .when(has, |d| d.child(icon(if open { "chevron-up" } else { "chevron-down" }, ui::muted())))
                             .when(has, |d| d.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
                                 if !v.open_steps.remove(&(tid, k)) { v.open_steps.insert((tid, k)); v.opened.insert((tid, k), Instant::now()); }
                                 cx.notify();
                             }))))
                         .when(open, |d| d
-                            .when(!rows.is_empty(), |d| d.child(ui::bevel(div().max_w(px(680.)).py_1().rounded(px(16.)).bg(ui::card()).flex().flex_col()
+                            .when(!rows.is_empty(), |d| d.child(ui::bevel(div().max_w(px(680.)).py_1().rounded(px(ui::R_LG)).bg(ui::card()).flex().flex_col()
                                 .opacity(card_e).mt(px((1. - card_e) * 8.)).children(rows))))
-                            .when_some(shot, |d, s| d.child(ui::bevel(div().w(px(560.)).h(px(350.)).rounded(px(16.)).overflow_hidden().bg(ui::card())
+                            .when_some(shot, |d, s| d.child(ui::bevel(div().w(px(560.)).h(px(350.)).rounded(px(ui::R_LG)).overflow_hidden().bg(ui::card())
                                 .opacity(card_e).mt(px((1. - card_e) * 8.)).child(img(s).w(px(560.)).h(px(350.))))))))
                     .into_any_element()
             }
@@ -2504,22 +2534,22 @@ impl Maev {
             self.slide = Default::default();
         }
         let btn = |id: &'static str, t: &'static str, primary: bool| {
-            let d = div().id(id).px_4().h(px(30.)).rounded(px(8.)).flex().items_center().text_sm().child(t);
-            if primary { d.bg(rgb(ui::BLUE)).text_color(white) } else { ui::bevel(d.bg(ui::card()).text_color(ui::text())) }
+            let d = div().id(id).px_4().h(px(30.)).rounded(px(ui::R_SM)).flex().items_center().text_sm().child(t);
+            if primary { d.bg(ui::accent()).text_color(white) } else { ui::bevel(d.bg(ui::card()).text_color(ui::text())) }
         };
         let (hx, hw) = self.slide.handle();
         let slid = self.slide.done.is_some();
         let slide = div().relative().flex_none().w(px(blocks::SLIDE_W)).h(px(blocks::SLIDE_H)).rounded_full().bg(ui::hover_strong()).overflow_hidden()
-            .child(div().absolute().left(px(blocks::SLIDE_PAD)).top(px(blocks::SLIDE_PAD)).h(px(blocks::SLIDE_GRIP)).w(px(hx + hw)).rounded_full().bg(rgba(0x2F6BFF33)))
+            .child(div().absolute().left(px(blocks::SLIDE_PAD)).top(px(blocks::SLIDE_PAD)).h(px(blocks::SLIDE_GRIP)).w(px(hx + hw)).rounded_full().bg(ui::accent_soft()))
             .child(div().absolute().left_0().top_0().size_full().flex().items_center().justify_center().text_sm().text_color(ui::muted())
                 .opacity(self.slide.label_alpha()).child(if slid { "" } else { "Slide to allow" }))
             .child(div().id("slide-grip").absolute().left(px(blocks::SLIDE_PAD + hx)).top(px(blocks::SLIDE_PAD)).w(px(hw)).h(px(blocks::SLIDE_GRIP))
-                .rounded_full().bg(rgb(ui::BLUE)).flex().items_center().justify_center().gap_2().text_sm().text_color(white).cursor_grab()
+                .rounded_full().bg(ui::accent()).flex().items_center().justify_center().gap_2().text_sm().text_color(white).cursor_grab()
                 .child(icon(if slid { "check" } else { "arrow-right" }, white)).when(slid, |d| d.child("Allowed"))
                 .on_mouse_down(MouseButton::Left, cx.listener(|v, e: &MouseDownEvent, _, cx| { v.slide.press(f32::from(e.position.x)); cx.notify(); })));
-        let ask_card = approval.map(|(what, strong)| ui::bevel(div().p_4().rounded(px(14.)).bg(ui::card()).flex().flex_col().gap_3())
+        let ask_card = approval.map(|(what, strong)| ui::bevel(div().p_4().rounded(px(ui::R_LG)).bg(ui::card()).flex().flex_col().gap_3())
             .child(div().flex().items_center().gap_3()
-                .child(icon("hand", rgb(ui::BLUE)))
+                .child(icon("hand", ui::accent()))
                 .child(div().flex_1().text_sm().text_color(ui::text()).child(format!("Maev wants to: {what}"))))
             .child(div().flex().items_center().gap_3()
                 .when(strong, |d| d.child(slide))
@@ -2536,7 +2566,7 @@ impl Maev {
                 .when_some(timer.clone(), |d, t| d.child(div().flex().items_center().gap_1().text_sm().text_color(ui::muted())
                     .child("Working for").child(rolled(&self.roll_timer, &t, 20.))
                     .when_some(retry, |d, r| d.child(format!("· {r}")))))
-                .when_some(error, |d, e| d.child(div().text_sm().text_color(rgb(0xE5484D)).child(e))));
+                .when_some(error, |d, e| d.child(div().text_sm().text_color(ui::danger()).child(e))));
 
         // ---- the agent's tab: live, or a step of its run (Bencho's Step player) ----
         let frame = self.last_shot.clone();
@@ -2546,13 +2576,13 @@ impl Maev {
         let fill = self.player.step(count);
         if self.player.playing() { window.request_animation_frame(); }
         let replay = self.player.at.and_then(|a| shot_steps.get(a)).and_then(|k| self.shots.get(&(tid, *k)).cloned());
-        let mini = |id: &'static str, name: &'static str| div().id(id).size(px(24.)).rounded(px(6.)).flex().items_center().justify_center()
+        let mini = |id: &'static str, name: &'static str| div().id(id).square(24.)
             .hover(|d| d.bg(ui::hover_strong())).child(icon(name, ui::muted()).size_3p5());
         let collapsed = self.live == 1;
         let url = info.url.clone();
         let title = if info.title.is_empty() { page::domain(&info.url) } else { info.title.clone() };
         let at = self.player.at;
-        let live = frame.filter(|_| self.live < 2).map(|buf| ui::bevel(div().w(px(384.)).rounded(px(14.)).bg(ui::card()).overflow_hidden().flex().flex_col()
+        let live = frame.filter(|_| self.live < 2).map(|buf| ui::bevel(div().w(px(384.)).rounded(px(ui::R_LG)).bg(ui::card()).overflow_hidden().flex().flex_col()
             .child(div().id("live-head").h(px(38.)).pl_3().pr_1p5().flex().items_center().gap_2().text_sm().text_color(ui::text()).cursor_grab()
                 .on_mouse_down(MouseButton::Left, cx.listener(|v, e: &MouseDownEvent, _, _| v.live_drag = Some((e.position, v.live_at))))
                 .child(match fav { Some(f) => img(f).size_4().into_any_element(), None => icon("globe", ui::muted()).into_any_element() })
@@ -2578,10 +2608,10 @@ impl Maev {
                             .when(cur, |d| d.child(div().h_full().w(px(blocks::STEP_BAR * if self.player.playing() { fill } else { 1. })).bg(ui::text())))
                             .on_click(cx.listener(move |v, _, _, cx| { v.player.pick(Some(n)); cx.notify(); }))
                     })))
-                    .child(div().id("live-now").px_2().h(px(22.)).rounded(px(6.)).flex().items_center().text_xs()
-                        .text_color(if at.is_none() { rgb(ui::BLUE) } else { ui::muted() }).child("Live")
+                    .child(div().id("live-now").px_2().h(px(22.)).rounded(px(ui::R_XS)).flex().items_center().text_xs()
+                        .text_color(if at.is_none() { ui::accent() } else { ui::muted() }).child("Live")
                         .on_click(cx.listener(|v, _, _, cx| { v.player.pick(None); cx.notify(); }))))))));
-        let reopen = (self.live == 2).then(|| ui::bevel(mini("live-reopen", "globe").size(px(32.)).rounded(px(9.)).bg(ui::card()))
+        let reopen = (self.live == 2).then(|| ui::bevel(mini("live-reopen", "globe").size(px(32.)).rounded(px(ui::R_SM)).bg(ui::card()))
             .on_click(cx.listener(|v, _, _, cx| { v.live = 0; cx.notify(); })));
         let busy = running;
         let (right, top) = self.live_at;
@@ -2632,7 +2662,7 @@ impl Maev {
             .child(img(orb::flat(if ui::dark() { 0x3A3A3F } else { 0xD1D1D6 })).size(px(80.)))
             .child(div().h(px(56.)))
             .when(self.creating, |d| d.child(div().w_full().max_w(px(760.)).mb_3().px_6().flex().items_center().gap_2().text_sm().text_color(ui::muted())
-                .child(icon("plus", rgb(ui::BLUE))).child(div().flex_1().child("New agent: describe the job it should do. The first line becomes its name."))
+                .child(icon("plus", ui::accent())).child(div().flex_1().child("New agent: describe the job it should do. The first line becomes its name."))
                 .child(div().id("cancel-agent").cursor_pointer().hover(|d| d.text_color(ui::text())).child("Cancel")
                     .on_click(cx.listener(|v, _, _, cx| { v.creating = false; cx.notify(); })))))
             .when(self.ask, |d| d.when_some(self.attached(cx), |d, c| d.child(div().w_full().max_w(px(760.)).mb_3().child(c))))
@@ -2648,13 +2678,13 @@ impl Maev {
                     .hover(|d| d.text_color(ui::text())).child(icon("plus", ui::muted())).child("New agent")
                     .on_click(cx.listener(|v, _, window, cx| v.new_agent(window, cx))))
                 .child({
-                    let c = if self.ask_first { rgb(ui::BLUE) } else { ui::muted() };
+                    let c = if self.ask_first { ui::accent() } else { ui::muted() };
                     let (a, b) = (self.toggle.thumb.pos, self.toggle.drop.pos);
                     let (l, r) = (a.min(b), a.max(b));
                     let pad = blocks::Toggle::pad();
                     let blob = |x: f32, s: f32| div().absolute().left(px(x + (blocks::TOGGLE_THUMB - s) / 2.)).top(px(pad + (blocks::TOGGLE_THUMB - s) / 2.)).size(px(s)).rounded_full().bg(white());
                     div().id("ask-first").flex().items_center().gap_2().text_sm().text_color(c).child("Ask first")
-                        .child(div().relative().w(px(blocks::TOGGLE_W)).h(px(blocks::TOGGLE_H)).rounded_full().bg(if self.ask_first { rgb(ui::BLUE) } else { ui::hover_strong() })
+                        .child(div().relative().w(px(blocks::TOGGLE_W)).h(px(blocks::TOGGLE_H)).rounded_full().bg(if self.ask_first { ui::accent() } else { ui::hover_strong() })
                             // the waist between thumb and drop while crossing
                             .child(div().absolute().left(px(l + 4.)).top(px(pad + 5.)).w(px((r - l).max(0.) + blocks::TOGGLE_THUMB - 8.)).h(px(blocks::TOGGLE_THUMB - 10.)).rounded_full().bg(white()))
                             .child(blob(b, blocks::TOGGLE_THUMB * 0.7)).child(blob(a, blocks::TOGGLE_THUMB)))
@@ -2678,15 +2708,15 @@ fn md_style() -> gpui_kit::component::text::TextViewStyle {
     use gpui::StyleRefinement as S;
     gpui_kit::component::text::TextViewStyle::default()
         .paragraph_gap(rems(0.6))
-        .table(S::default().bg(ui::card()).border_1().border_color(ui::hairline()).rounded(px(12.)))
-        .table_head(S::default().bg(ui::surface()).text_color(ui::muted()).text_size(px(12.5)).font_weight(FontWeight::MEDIUM))
-        .table_cell(S::default().px(px(12.)).py(px(7.)).border_color(ui::hairline()).text_size(px(13.5)))
+        .table(S::default().bg(ui::card()).border_1().border_color(ui::hairline()).rounded(px(ui::R_LG)))
+        .table_head(S::default().bg(ui::surface()).text_color(ui::muted()).text_xs().font_weight(FontWeight::MEDIUM))
+        .table_cell(S::default().px(px(12.)).py(px(7.)).border_color(ui::hairline()).text_sm())
 }
 
 struct Tip(String);
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        ui::bevel(div().px_3().py_2().rounded(px(8.)).bg(ui::card()).text_xs().text_color(ui::text()).flex().flex_col().gap_1())
+        ui::bevel(div().px_3().py_2().rounded(px(ui::R_SM)).bg(ui::card()).text_xs().text_color(ui::text()).flex().flex_col().gap_1())
             .children(self.0.lines().map(|l| div().whitespace_nowrap().child(l.to_string())))
     }
 }
@@ -2781,23 +2811,23 @@ impl Render for DlMenu {
             let status = if d.canceled { "Canceled".to_string() } else if d.done { fmt_size(d.received) }
                 else if d.total > 0 { format!("{} of {} · {}%", fmt_size(d.received), fmt_size(d.total), d.received * 100 / d.total) } else { format!("{} so far", fmt_size(d.received)) };
             let path = d.path.clone();
-            div().id(("dl", d.id as usize)).h(px(52.)).flex().items_center().gap_2p5().px_2p5().rounded(px(8.)).hover(|d| d.bg(ui::hover()))
+            div().id(("dl", d.id as usize)).h(px(52.)).flex().items_center().gap_2p5().px_2p5().rounded(px(ui::R_SM)).hover(|d| d.bg(ui::hover()))
                 .child(icon("file"))
                 .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
                     .child(div().truncate().text_sm().text_color(ui::text()).child(d.name.clone()))
                     .when(!d.done && !d.canceled, |c| c.child(div().relative().h(px(5.)).rounded_full().bg(ui::hover()).overflow_hidden()
-                        .child(if d.total > 0 { div().h_full().rounded_full().bg(rgb(ui::BLUE)).w(relative(d.received as f32 / d.total as f32)) }
+                        .child(if d.total > 0 { div().h_full().rounded_full().bg(ui::accent()).w(relative(d.received as f32 / d.total as f32)) }
                             // Size unknown: a short segment sweeps across instead.
-                            else { div().absolute().top_0().h_full().w(relative(0.3)).rounded_full().bg(rgb(ui::BLUE)).left(relative(sweep)) })))
+                            else { div().absolute().top_0().h_full().w(relative(0.3)).rounded_full().bg(ui::accent()).left(relative(sweep)) })))
                     .child(div().text_xs().text_color(ui::muted()).child(status)))
                 .when(d.done, |c| c.cursor_pointer().on_click(move |_, _, _| { let _ = std::process::Command::new("open").arg(&path).spawn(); }))
         }).collect();
         let dir = download_dir();
-        div().size_full().p(px(2.)).child(ui::bevel(div().size_full().p_1().rounded(px(12.)).bg(ui::card()).flex().flex_col()
+        div().size_full().p(px(2.)).child(ui::overlay(div().size_full().p_1().rounded(px(ui::R_LG)).bg(ui::card()).flex().flex_col()
             .child(div().px_2p5().pt_1p5().pb_1().text_xs().text_color(ui::muted()).child("Recent downloads"))
             .children(rows)
             .child(div().mx_2().my_1().h(px(1.)).bg(ui::hairline()))
-            .child(div().id("dl-finder").h(px(36.)).flex().items_center().gap_2p5().px_2p5().rounded(px(8.)).cursor_pointer().hover(|d| d.bg(ui::hover()))
+            .child(div().id("dl-finder").h(px(36.)).flex().items_center().gap_2p5().px_2p5().rounded(px(ui::R_SM)).cursor_pointer().hover(|d| d.bg(ui::hover()))
                 .text_sm().text_color(ui::text()).child(icon("folder")).child("Show in Finder")
                 .on_click(cx.listener(move |m, _, window, cx| { let _ = std::process::Command::new("open").arg(&dir).spawn(); m.close(window, cx); })))))
     }
@@ -2869,7 +2899,7 @@ struct TabDrag(usize, SharedString);
 
 impl Render for TabDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().px_3().h(px(28.)).flex().items_center().rounded(px(8.)).bg(ui::card()).border_1().border_color(ui::hairline()).shadow_md()
+        div().px_3().h(px(28.)).flex().items_center().rounded(px(ui::R_SM)).bg(ui::card()).border_1().border_color(ui::hairline()).shadow_md()
             .text_sm().text_color(ui::text()).max_w(px(220.)).truncate().child(self.1.clone())
     }
 }
