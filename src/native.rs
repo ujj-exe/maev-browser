@@ -121,6 +121,10 @@ pub fn set_frame(view: *mut std::ffi::c_void, parent_h: f64, x: f64, y: f64, w: 
     unsafe {
         let superview: *mut AnyObject = msg_send![view, superview];
         if superview.is_null() { return; }
+        // A video in fullscreen: WebKit has moved the page into its own screen-sized window. Sizing it back
+        // to the card left the video window-sized in a corner of a black screen.
+        let fs: Bool = msg_send![view, respondsToSelector: sel!(fullscreenState)];
+        if fs.as_bool() && { let s: isize = msg_send![view, fullscreenState]; s != 0 } { return; }
         let flipped: Bool = msg_send![superview, isFlipped];
         let oy = if flipped.as_bool() { y } else { parent_h - y - h };
         let rect = CGRect { origin: CGPoint { x, y: oy }, size: CGSize { width: w, height: h } };
