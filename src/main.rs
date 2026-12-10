@@ -106,10 +106,8 @@ thread_local! {
     static SHORTCUTS: RefCell<Vec<Shortcut>> = const { RefCell::new(Vec::new()) };
     /// Content card corner radius: the window's radius minus the inset, so the corners are concentric.
     static CARD_R: Cell<f32> = const { Cell::new(8.) };
-    /// Tabs on top: whether the address row shows (it pushes the page down).
-    static BAR: Cell<bool> = const { Cell::new(true) };
-    /// Each page's height when it last stood still (see sync_size).
-    static HELD: RefCell<HashMap<usize, f32>> = RefCell::new(HashMap::new());
+    /// Tabs on top: how far the address row is open, 0 to 1 (it pushes the page down as it drops).
+    static BAR: Cell<f32> = const { Cell::new(1.) };
     static WIN_R: Cell<f32> = const { Cell::new(16.) }; // the window's corner radius now: 0 in full screen
     static WIN_R0: Cell<f32> = const { Cell::new(16.) }; // ...and out of it
     static FULL: Cell<bool> = const { Cell::new(false) };
@@ -1107,7 +1105,7 @@ impl Maev {
     }
 
     /// Where the page starts: below the toolbar, and the tab row when it's on.
-    fn top(&self) -> f32 { if self.top_tabs { STRIP + if BAR.get() { TOOLBAR - INSET } else { 0. } } else { TOOLBAR } }
+    fn top(&self) -> f32 { if self.top_tabs { STRIP + BAR.get() * (TOOLBAR - INSET) } else { TOOLBAR } }
 
     fn sync_size(&self, window: &Window) {
         thread_local! { static SHOWN: RefCell<std::collections::HashSet<usize>> = RefCell::new(Default::default()); }
@@ -1138,11 +1136,7 @@ impl Maev {
                 if split { native::reveal(b.view(), motion::PAGE as f64); }
             }
             let m = |key, v| self.motion.to(key, id, v, motion::SLIDE);
-            let (ty, th) = (y, ch);
             let (x, y, cw, ch) = (m("px", x), m("py", y), m("pw", cw), m("ph", ch));
-            // While the page slides up or down it keeps the size it last settled at (resizing every frame makes heavy pages
-            // relayout and stutter), no taller than where it's going; it takes its new height once it lands.
-            let ch = HELD.with_borrow_mut(|h| if (ty - y).abs() > 0.5 { h.get(&id).copied().unwrap_or(ch).min(th) } else { h.insert(id, ch); ch });
             if split { place(b.view(), x, y, cw, ch, 10., true) } else { place(b.view(), x, y, cw, ch, r, self.top_tabs) }
         }
         // The agent's tab comes into the window while you look at it, and otherwise waits in its own
@@ -1675,7 +1669,8 @@ impl gpui_kit::Render for Maev {
                 None => vault::exists(),
             })
             || (live && self.page_browser().is_some_and(|b| (b.zoom_level() - 1.).abs() > 0.01));
-        if BAR.replace(bar) != bar { self.sync_size(window); }
+        let bar_k = self.motion.glide("bar", 0, if bar { 1. } else { 0. }, motion::SLIDE);
+        if BAR.replace(bar_k) != bar_k { self.sync_size(window); }
         let toolbar = div().h(px(TOOLBAR - INSET)).flex().items_center().gap_1p5().px_3().pl(px(12. + if self.top_tabs { 0. } else { 100. * p })).when(!self.top_tabs, |d| d.border_b_1().border_color(ui::hairline()))
             .children(navs_bar)
             .child(div().flex_1().ml_2().flex().items_center().gap_2().text_sm().text_color(ui::text())
@@ -1818,8 +1813,8 @@ impl gpui_kit::Render for Maev {
                         div().flex().flex_col().flex_1().mt(px(STRIP))
                             .child({
                                 // The address row drops down (and back up) with the page under it.
-                                let k = self.motion.to("bar", 0, if bar { 1. } else { 0. }, motion::SLIDE);
-                                div().flex_none().h(px((TOOLBAR - INSET) * k)).overflow_hidden().opacity(k).when(k > 0.01, |d| d.child(toolbar))
+                                let k = bar_k;
+                                div().flex_none().h(px((TOOLBAR - INSET) * k)).overflow_hidden().opacity(((k - 0.4) / 0.6).clamp(0., 1.)).when(k > 0.01, |d| d.child(toolbar))
                             })
                             .when_some(nav, |d, n| d.child(n))
                             .child(div().flex_1().min_h_0().flex().flex_col().px(px(INSET)).pb(px(INSET)).child(content.rounded(px(14.)).bg(ui::surface()).overflow_hidden()))
