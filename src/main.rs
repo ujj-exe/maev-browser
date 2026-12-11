@@ -93,6 +93,9 @@ thread_local! {
     static DIRTY: Cell<bool> = const { Cell::new(false) };
     /// URLs pages asked to open in a new window; opened as tabs.
     static POPUPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Popups WebKit made (they keep window.opener), waiting for a tab; and tabs whose page called window.close().
+    static OPENED: RefCell<Vec<web::Tab>> = const { RefCell::new(Vec::new()) };
+    static CLOSING: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
     /// Links ⌘-clicked or middle-clicked: opened as tabs behind the open one.
     static BACKGROUND: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// A choice from a tab's right-click menu: (tab, item).
@@ -1043,6 +1046,16 @@ impl Maev {
             if !links.is_empty() { cx.activate(true); window.activate_window(); }
             for url in links { self.new_tab(window, cx); self.open_url(&url, window, cx); }
             for (u, bg) in PRIVATE_LINKS.take() { self.new_private(&u, !bg, window, cx); }
+            for t in OPENED.take() {
+                self.new_tab(window, cx);
+                web::attach(&t, native::content_view(window));
+                self.tabs[self.active] = Some(t);
+                self.sync_size(window);
+                cx.notify();
+            }
+            for id in CLOSING.take() {
+                if let Some(i) = self.tabs.iter().position(|t| t.as_ref().is_some_and(|b| b.identifier() == id)) { self.close_tab(i, window, cx); }
+            }
             if let Some((id, origin, user, pass)) = SAVE_OFFER.take() {
                 let known = self.vault_has.as_ref().is_some_and(|h| h.iter().any(|(s, u)| vault::same_site(s, &origin) && *u == user));
                 if vault::exists() && !known { self.save_offer = Some((id, origin, user, pass, Instant::now())); cx.notify(); }

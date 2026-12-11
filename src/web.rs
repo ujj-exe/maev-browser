@@ -64,7 +64,8 @@ addEventListener('scroll', e => {
 
 /// Reports media start/stop and typing into the page (both keep a tab awake), and counts key-ups (so the agent knows its keys landed).
 /// Runs in the page's own world, before its scripts, so sites see no WebAuthn support.
-const NO_PASSKEYS_JS: &str = "delete window.PublicKeyCredential; if (navigator.credentials) { navigator.credentials.create = navigator.credentials.get = () => Promise.reject(new DOMException('Passkeys are not available', 'NotAllowedError')); }";
+// Not on Google's sign-in: its "Verify it's you" step hangs when passkeys are missing or fail.
+const NO_PASSKEYS_JS: &str = "if (location.hostname !== 'accounts.google.com') { delete window.PublicKeyCredential; if (navigator.credentials) { navigator.credentials.create = navigator.credentials.get = () => Promise.reject(new DOMException('Passkeys are not available', 'NotAllowedError')); } }";
 const WATCH_JS: &str = "window.__maevKeys = 0; addEventListener('keyup', () => window.__maevKeys++, true);
 const m = window.webkit.messageHandlers.maev, r = () => m.postMessage('a' + ([...document.querySelectorAll('video,audio')].some(v => !v.paused && !v.muted) ? 1 : 0));
 for (const e of ['play', 'pause', 'ended', 'volumechange']) document.addEventListener(e, r, true);
@@ -244,6 +245,11 @@ pub fn file_url(p: &std::path::Path) -> Option<String> {
 
 pub fn new_tab(url: &str, parent: *mut std::ffi::c_void) -> Tab { new_tab_in(url, parent, false) }
 
+/// Puts a page WebKit already made (a popup) into `parent`.
+pub fn attach(t: &Tab, parent: *mut std::ffi::c_void) {
+    if let Some(p) = unsafe { (parent as *mut NSView).as_ref() } { p.addSubview(&t.wv); }
+}
+
 pub fn new_tab_in(url: &str, parent: *mut std::ffi::c_void, private: bool) -> Tab {
     let t = make_in(false, private);
     if let Some(p) = unsafe { (parent as *mut NSView).as_ref() } { p.addSubview(&t.wv); }
@@ -264,7 +270,12 @@ fn make_in(agent: bool, private: bool) -> Tab {
             c
         }).clone());
     }
-    let wv = unsafe { WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), NSRect::new(NSPoint::new(0., 0.), NSSize::new(AGENT_W, AGENT_H)), &cfg) };
+    wrap(&cfg, agent, private)
+}
+
+/// A page on `cfg` with Maev's delegates, registered as a tab.
+fn wrap(cfg: &WKWebViewConfiguration, agent: bool, private: bool) -> Tab {
+    let wv = unsafe { WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm()), NSRect::new(NSPoint::new(0., 0.), NSSize::new(AGENT_W, AGENT_H)), cfg) };
     let h = HANDLER.with_borrow(|h| h.clone()).unwrap();
     unsafe {
         wv.setUIDelegate(Some(ProtocolObject::from_ref(&*h)));
@@ -616,20 +627,34 @@ define_class!(
     unsafe impl WKUIDelegate for Handler {
         /// Pages that open a window (target=_blank, window.open) get a tab instead; the agent's stay in its own tab.
         #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
-        fn popup(&self, wv: &WKWebView, _c: &WKWebViewConfiguration, action: &WKNavigationAction, _f: &WKWindowFeatures) -> Option<Retained<WKWebView>> {
+        fn popup(&self, wv: &WKWebView, c: &WKWebViewConfiguration, action: &WKNavigationAction, _f: &WKWindowFeatures) -> Option<Retained<WKWebView>> {
             let req = unsafe { action.request() };
             // Only web addresses: Maev's own loads skip WebKit's checks, so a page's window.open("file:///...")
             // would otherwise open (and let the agent read) local files.
             let web = req.URL().and_then(|u| u.scheme()).is_some_and(|s| { let s = s.to_string().to_lowercase(); s == "https" || s == "http" });
+            let mut made = None;
             if !web { open_app_link(wv, &req); }
             else if agent_tab().is_some_and(|a| std::ptr::eq(&*a.wv, wv)) { unsafe { wv.loadRequest(&req) }; }
             else if let Some(u) = req.URL().and_then(|u| u.absoluteString()) {
                 let bg = unsafe { action.modifierFlags() }.contains(NSEventModifierFlags::Command) || unsafe { action.buttonNumber() } == 2;
                 if is_private(wv) { crate::PRIVATE_LINKS.with_borrow_mut(|p| p.push((u.to_string(), bg))); }
-                else { (if bg { &crate::BACKGROUND } else { &crate::POPUPS }).with_borrow_mut(|p| p.push(u.to_string())); }
+                else if bg { crate::BACKGROUND.with_borrow_mut(|p| p.push(u.to_string())); }
+                else {
+                    // A real popup on WebKit's config, so the page keeps window.opener: "Sign in with Google" and
+                    // other OAuth popups hand their result back through it, and spin forever without it.
+                    let t = wrap(c, false, false);
+                    made = Some(t.wv.clone());
+                    crate::OPENED.with_borrow_mut(|o| o.push(t));
+                }
                 crate::DIRTY.set(true);
             }
-            None
+            made
+        }
+
+        /// The page called window.close() (a sign-in popup that's done): close its tab.
+        #[unsafe(method(webViewDidClose:))]
+        fn did_close(&self, wv: &WKWebView) {
+            if let Some(id) = id_of(wv).filter(|_| !is_agent(wv)) { crate::CLOSING.with_borrow_mut(|c| c.push(id)); crate::DIRTY.set(true); }
         }
 
         /// Camera and microphone: ask once per site and kind, for this run. The agent never gets them.
@@ -789,6 +814,12 @@ define_class!(
         fn context_menu(&self, wv: &WKWebView, menu: &NSMenu, el: &AnyObject, _info: *mut AnyObject, done: &block2::DynBlock<dyn Fn(*mut NSMenu)>) {
             menu_downloads(wv, menu, el, self);
             done.call((menu as *const NSMenu as *mut NSMenu,));
+        }
+        // Private UI delegate call: without it window.outerWidth/outerHeight are 0, and pages that read the zoom
+        // from outerWidth / innerWidth (Google Sheets) draw their canvas at a fraction of the resolution: blurry.
+        #[unsafe(method(_webView:getWindowFrameWithCompletionHandler:))]
+        fn window_frame(&self, wv: &WKWebView, done: &block2::DynBlock<dyn Fn(NSRect)>) {
+            done.call((wv.window().map_or(wv.frame(), |w| w.frame()),));
         }
         #[unsafe(method(maevDownload:))]
         fn menu_download(&self, item: &NSMenuItem) {
