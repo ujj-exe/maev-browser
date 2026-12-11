@@ -26,7 +26,7 @@ curl -fsSL https://raw.githubusercontent.com/ujj-exe/maev-browser/main/install.s
 
 Downloads the latest build (made by GitHub from `main` on every push) and puts it in `/Applications`, so there's nothing to compile. Runs on Apple Silicon and Intel Macs with macOS 12 or later. Use this command rather than downloading the zip in a browser: the app isn't notarized, and a browser download makes macOS block it until you allow it in System Settings → Privacy & Security. To build from source instead, add `MAEV_SOURCE=1` before `sh` (needs Xcode's command line tools; Rust is installed for you if missing). Agents also need the [`claude` CLI](https://docs.anthropic.com/en/docs/claude-code), installed and signed in.
 
-**Updates:** Maev checks GitHub for a newer version at launch and every 6 hours. When there is one, an **Update** button appears in the toolbar: it rebuilds Maev in the background, then **Restart** opens the new build.
+**Updates:** Maev checks GitHub for a newer version at launch and every hour (or right away from Settings → General → Check now). When there is one, an **Update** button appears in the toolbar: it downloads the new build in the background, then **Restart** opens it.
 
 ### Build it yourself
 
@@ -46,7 +46,7 @@ Measured on an M2 MacBook with 16 GB, macOS 26.5, release build.
 | **App size** | 41 MB |
 | **Maev's own process** | ~108 MB with 6 sites open (pages run in WebKit's processes) |
 | **Blocking rules built in** | ~164,000 (EasyList 81k, EasyPrivacy 57k, cookie banners 25k) |
-| **Codebase** | ~5,900 lines of Rust |
+| **Codebase** | ~7,300 lines of Rust |
 | **Vault** | 256-bit keys, ML-KEM-768 + X25519, Argon2id at 64 MiB |
 
 ## Why Maev
@@ -61,10 +61,10 @@ Most agentic browsers ask you to trust a cloud service with your logged-in sessi
 ## Features
 
 ### Agents
-- **Agents, not tasks.** Create agents and chat with them. Each keeps its own memory and drives its own tabs.
-- **Works in the background.** An agent's tab keeps running at full speed while you use other tabs.
+- **One agent: Maev.** One ongoing chat, no tasks or sessions to manage. It keeps its own memory and drives its own tab.
+- **Works in the background.** Maev's tab keeps running at full speed while you use other tabs.
 - **Prompt bar (⌃⌥).** Press Control-Option on any page to ask Maev about it, or have it act on the tab you're looking at.
-- **Fast browser use.** One small action per tool call, each answered with the new page state, so the model never spends a turn just looking. Compact page snapshots with stable element ids, waits on DOM quiet instead of fixed sleeps, and one long-lived session per agent so prompt caching keeps working.
+- **Fast browser use.** One small action per tool call, each answered with the new page state, so the model never spends a turn just looking. Compact page snapshots with stable element ids, waits on DOM quiet instead of fixed sleeps, and one long-lived session so prompt caching keeps working.
 - **Real input.** Clicks and typing arrive as trusted macOS events, so sites behave the way they do for you.
 - **Memory you can read.** Agents keep plain markdown notes per site and per topic, which you can open and edit.
 
@@ -145,11 +145,11 @@ Please open a [private security advisory](../../security/advisories/new) instead
 
 | Module | Role |
 |---|---|
-| `main.rs` | The gpui window: tabs, agents, chat, settings |
+| `main.rs` | The gpui window: tabs, the agent chat, settings |
 | `web.rs` | WKWebView tabs, permissions, downloads, popups |
 | `engine.rs` | The agent's hands: isolated scripts and trusted input events |
 | `page.rs`, `script.rs` | Browser actions, page snapshots, the approval policy |
-| `runner.rs` | One long-lived `claude` session per agent, agent memory |
+| `runner.rs` | The agent's long-lived `claude` session and its memory |
 | `mcp.rs` | The local tool server agents talk to |
 | `vault.rs` | The post-quantum vault |
 | `shield.rs` | Ad, tracker and cookie-banner blocking |
@@ -158,7 +158,7 @@ Please open a [private security advisory](../../security/advisories/new) instead
 
 ## Roadmap
 
-- [x] Agents with memory, background tabs and the prompt bar
+- [x] An agent with memory, a background tab and the prompt bar
 - [x] Post-quantum vault with Touch ID
 - [x] Built-in ad, tracker and cookie-banner blocking
 - [ ] Learned replays: repeat tasks with zero model calls
