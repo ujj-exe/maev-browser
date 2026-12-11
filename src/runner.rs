@@ -202,23 +202,6 @@ pub fn load_all(ask_first: bool) -> Vec<Arc<Task>> {
     }).collect()
 }
 
-/// A new agent from a description of its job; its name is the description's first line.
-pub fn create(job: &str, ask_first: bool) -> Arc<Task> {
-    let first = job.lines().next().unwrap_or("").trim();
-    let name = if first.chars().count() > 40 { format!("{}…", first.chars().take(40).collect::<String>()) } else { first.to_string() };
-    let base = slug(&name);
-    let base = if base.is_empty() { "agent".to_string() } else { base };
-    let dir = (1..).map(|n| agents_root().join(if n == 1 { base.clone() } else { format!("{base}-{n}") })).find(|d| !d.exists()).unwrap();
-    let _ = std::fs::create_dir_all(dir.join("conversation"));
-    let _ = std::fs::write(dir.join("job.md"), job.trim());
-    let _ = std::fs::write(dir.join("name"), &name);
-    // Next colour after every agent's so far (Maev is 0).
-    let used = std::fs::read_dir(agents_root()).into_iter().flatten().flatten().filter_map(|e| read(&e.path(), "color").parse::<usize>().ok()).max().unwrap_or(0);
-    let _ = std::fs::write(dir.join("color"), (used + 1).to_string());
-    ensure_folder(&dir);
-    Arc::new(task(dir, name, ask_first))
-}
-
 /// Deletes an agent: stops it and moves its folder to agents/.trash (recoverable by hand).
 pub fn remove(task: &Task) {
     task.close();

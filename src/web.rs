@@ -49,6 +49,19 @@ const READER_JS: &str = r#"(() => {
 const AGENT_W: f64 = 1440.;
 const AGENT_H: f64 = 900.;
 
+/// Maev's scrollbar instead of macOS's: a thin gray pill shown while the element scrolls, gone 1 s after.
+const SCROLLBAR_JS: &str = "const s = document.createElement('style');
+s.textContent = '::-webkit-scrollbar{width:10px;height:10px;background:transparent}::-webkit-scrollbar-corner{background:transparent}::-webkit-scrollbar-thumb{border-radius:5px;border:3px solid transparent;background:transparent padding-box}.maev-scrolling::-webkit-scrollbar-thumb,::-webkit-scrollbar-thumb:active{background-color:rgba(128,128,128,.6)}';
+document.documentElement.append(s);
+const t = new Map();
+addEventListener('scroll', e => {
+  const el = e.target === document ? document.documentElement : e.target;
+  if (!(el instanceof Element)) return;
+  el.classList.add('maev-scrolling');
+  clearTimeout(t.get(el));
+  t.set(el, setTimeout(() => { el.classList.remove('maev-scrolling'); t.delete(el); }, 1000));
+}, { capture: true, passive: true });";
+
 /// Reports media start/stop and typing into the page (both keep a tab awake), and counts key-ups (so the agent knows its keys landed).
 /// Runs in the page's own world, before its scripts, so sites see no WebAuthn support.
 const NO_PASSKEYS_JS: &str = "delete window.PublicKeyCredential; if (navigator.credentials) { navigator.credentials.create = navigator.credentials.get = () => Promise.reject(new DOMException('Passkeys are not available', 'NotAllowedError')); }";
@@ -282,6 +295,7 @@ pub fn start(shield_on: bool) {
         let ucc = WKUserContentController::new(mtm);
         ucc.addScriptMessageHandler_contentWorld_name(ProtocolObject::from_ref(&*h), &world, &ns("maev"));
         ucc.addUserScript(&script(WATCH_JS, false, false));
+        ucc.addUserScript(&script(SCROLLBAR_JS, false, false));
         // ponytail: no passkeys until Maev has Apple's browser passkey entitlement; hiding WebAuthn makes sites
         // offer password/code instead of failing. Remove once the entitlement is in.
         ucc.addUserScript(&WKUserScript::initWithSource_injectionTime_forMainFrameOnly(WKUserScript::alloc(mtm),

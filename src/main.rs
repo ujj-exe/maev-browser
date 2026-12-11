@@ -33,6 +33,9 @@ use std::{
 const SIDEBAR: f32 = 248.;
 const TOOLBAR: f32 = 54.;
 /// The optional tab row above the toolbar (Settings: Tabs on top).
+/// Settings' own sidebar, and where it and the page start (below the traffic lights).
+const SETTINGS_SIDE: f32 = 220.;
+const SETTINGS_TOP: f32 = 44.;
 const STRIP: f32 = 38.; // tab row; its tabs centre at y 21, level with the traffic lights (moved up for it)
 const INSET: f32 = 8.;
 
@@ -52,6 +55,9 @@ struct Download { id: u32, name: String, path: String, received: i64, total: i64
 
 #[derive(Clone)]
 struct Visit { time: u64, url: String, title: String, icon: String }
+
+/// How long the zoom % stays in the top strip after the last ⌘+/⌘-/⌘0.
+const ZOOM_HOLD: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Shortcut { NewTab, CloseTab, Reopen, FocusAddress, Reload, Back, Forward, Tab(usize), Step(isize), CopyUrl, Find, Print, HardReload, History, Pin, Private, Quit, Zoom(i32), Panel, Reader }
@@ -176,6 +182,8 @@ struct Maev {
     closed: Vec<String>,
     /// Offer to save a just-submitted sign-in: (tab id, site, username, password, when).
     save_offer: Option<(i32, String, String, zeroize::Zeroizing<String>, Instant)>,
+    /// When ⌘+/⌘-/⌘0 last changed the zoom: its % shows in the top strip, then fades.
+    zoomed: Option<Instant>,
     /// (site, username) of every vault login, known once the vault was unlocked this run; None before.
     vault_has: Option<Vec<(String, String)>>,
     /// Last check for tabs to put to sleep.
@@ -189,7 +197,6 @@ struct Maev {
     /// While dragging the popup: where the mouse and the popup were at the press.
     live_drag: Option<(Point<Pixels>, (f32, f32))>,
     /// The start page's prompt makes a new agent (New agent) instead of talking to Maev.
-    creating: bool,
     /// Model and effort (indexes into MODELS, EFFORTS) and the open picker menu: 0 none, 1 model, 2 effort.
     model: usize,
     effort: usize,
@@ -497,11 +504,11 @@ impl Maev {
             settings: None, engine: ENGINES.iter().position(|e| e.0 == pref("search").trim()).unwrap_or(0),
             restore: pref("restore").trim() != "0", login: pref("login").trim() != "0", top_tabs: pref("top_tabs").trim() == "1", session: String::new(),
             history: load_history(), addr_typed: String::new(), addr_fill: None, panel: false, float: None, bar_shut: None, drive_tab: None, agent_url: String::new(), seen: HashMap::new(), hist_q, cleared: [false; 3],
-            tasks: runner::load_all(pref("ask_first").trim() != "0"), tab_task: vec![None], asleep: vec![None], used: vec![now_secs()], closed: Vec::new(), save_offer: None, vault_has: None, swept: 0, chat: None, live: 0, live_at: (16., 16.), live_drag: None, ask_first: pref("ask_first").trim() != "0", reply,
+            tasks: runner::load_all(pref("ask_first").trim() != "0"), tab_task: vec![None], asleep: vec![None], used: vec![now_secs()], closed: Vec::new(), save_offer: None, zoomed: None, vault_has: None, swept: 0, chat: None, live: 0, live_at: (16., 16.), live_drag: None, ask_first: pref("ask_first").trim() != "0", reply,
             open_steps: Default::default(), steps_scroll: ScrollHandle::new(), seen_steps: 0,
             clock: Default::default(), toasts: Default::default(), slide: Default::default(), slide_for: String::new(),
             toggle: blocks::Toggle::new(pref("ask_first").trim() != "0"), roll_timer: Default::default(), roll_ctx: Default::default(), ctx_shown: 0.,
-            player: Default::default(), shots: HashMap::new(), task_site: HashMap::new(), last_shot: None, prev: HashMap::new(), last_sec: 0, creating: false, del_ask: None, last_chat: 0, menu: 0, menu_shut: None, dl_open: false, hist_page: 0, pins: serde_json::from_str(&pref("pins")).unwrap_or_default(), top: ((usize::MAX, (0, 0)), vec![]), vault_state: 0, vault_items: vec![], vault_msg: None, vault_made: false, is_default: Default::default(), vin,
+            player: Default::default(), shots: HashMap::new(), task_site: HashMap::new(), last_shot: None, prev: HashMap::new(), last_sec: 0, del_ask: None, last_chat: 0, menu: 0, menu_shut: None, dl_open: false, hist_page: 0, pins: serde_json::from_str(&pref("pins")).unwrap_or_default(), top: ((usize::MAX, (0, 0)), vec![]), vault_state: 0, vault_items: vec![], vault_msg: None, vault_made: false, is_default: Default::default(), vin,
             model: MODELS.iter().position(|m| m.1 == pref("model").trim()).unwrap_or(1),
             effort: EFFORTS.iter().position(|e| e.1 == pref("effort").trim()).unwrap_or(2), motion: Default::default(), page_key: String::new(), files: vec![], split: vec![], split_hint: None, update_seen: 0,
             dt: 0., reveal: HashMap::new(), born: HashMap::new(), opened: HashMap::new() };
@@ -941,7 +948,16 @@ impl Maev {
             Shortcut::Tab(n) => self.activate(if n == 8 { self.tabs.len() - 1 } else { n }, window, cx),
             Shortcut::Quit => cx.quit(),
             Shortcut::Panel => self.toggle_panel(window, cx),
-            Shortcut::Zoom(d) => if let Some(b) = self.page_browser() { b.zoom(d); cx.notify(); },
+            Shortcut::Zoom(d) => if let Some(b) = self.page_browser() {
+                b.zoom(d);
+                self.zoomed = Some(Instant::now());
+                // Redraw once the hold is over so the % starts fading.
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(ZOOM_HOLD).await;
+                    this.update(cx, |_, cx| cx.notify()).ok();
+                }).detach();
+                cx.notify();
+            },
         }
     }
 
@@ -1508,30 +1524,13 @@ impl gpui_kit::Render for Maev {
         // The same tab pills go in the sidebar, or in the row above the toolbar.
         let (tabs, strip_tabs) = if self.top_tabs { (vec![], tabs) } else { (tabs, vec![]) };
 
-        // While Settings is open the sidebar lists its sections instead of tabs.
-        let main = if let Some(open) = self.settings {
-            div().flex().flex_col().flex_1().gap_0p5()
-                .child(row().id("settings-back").mb_2().hover(|d| d.bg(ui::hover()))
-                    .child(icon("chevron-left", ui::muted())).child("Settings")
-                    .on_click(cx.listener(|v, _, window, cx| { v.settings = None; v.sync_size(window); cx.notify(); })))
-                .children(SECTIONS.iter().enumerate().map(|(i, (name, ic))| {
-                    let on = i == open;
-                    let r = row().id(("section", i)).when(!on, |d| d.text_color(ui::muted()))
-                        .child(icon(ic, if on { ui::text() } else { ui::muted() })).child(*name)
-                        .on_click(cx.listener(move |v, _, _, cx| { v.settings = Some(i); v.cleared = [false; 3]; cx.notify(); }));
-                    if on { ui::bevel(r.bg(ui::card())) } else { r.hover(|d| d.bg(ui::hover())) }
-                }))
-                .into_any_element()
-        } else {
+        let main = {
             div().flex().flex_col().flex_1().min_h_0()
                 .child(div().flex().gap_2().px_1().children(tiles.into_iter().map(tile)))
                 .when(!pins.is_empty(), |d| d.child(label("Pinned")).children(pins))
-                .child(div().flex().items_center().pr_1()
-                    .child(label("Agents").flex_1())
-                    .child(div().id("new-agent").mt_3().square(24.)
-                        .hover(|d| d.bg(ui::hover_strong())).child(icon("plus", ui::muted()))
-                        .on_click(cx.listener(|v, _, window, cx| v.new_agent(window, cx)))))
-                .children(self.tasks.iter().enumerate().map(|(i, t)| {
+                .child(label("Agent"))
+                // One agent: Maev. Agents made before this stay on disk, unlisted.
+                .children(self.tasks.iter().take(1).enumerate().map(|(i, t)| {
                     let running = t.state().running;
                     let asking = self.del_ask == Some(i);
                     // Bigger than tab rows: an agent is a place you go back to.
@@ -1639,8 +1638,7 @@ impl gpui_kit::Render for Maev {
                     .child(logo.size(px(20.)))
                     .on_click(cx.listener(|v, _, window, cx| {
                         if v.chat.is_some() { v.chat = None; v.sync_size(window); cx.notify(); }
-                        else if v.tasks.is_empty() { v.new_agent(window, cx); }
-                        else { v.open_task(v.last_chat.min(v.tasks.len() - 1), window, cx); }
+                        else { v.open_task(0, window, cx); }
                     })))
                 // No sidebar switch here: one button flips light and dark.
                 .child(div().id("theme-toggle").square(30.).cursor_pointer()
@@ -1659,32 +1657,13 @@ impl gpui_kit::Render for Maev {
             });
         let (navs_bar, navs_strip) = if self.top_tabs { (None, Some(navs)) } else { (Some(navs), None) };
         let (tools_bar, tools_strip) = if self.top_tabs { (None, Some(tools)) } else { (Some(tools), None) };
-        // Tabs on top: the address row shows only while it's in use (⌘L, the search button) or has something to offer.
+        // Tabs on top: the address row shows only while it's in use (⌘L, the search button, find).
         let bar = !self.top_tabs || (self.addr.read(cx).focus_handle(cx).is_focused(window) && native::gpui_has_keys(window))
-            || (self.finding && live)
-            || (self.agent_tab().is_some() && self.chat.is_none() && self.settings.is_none())
-            || self.save_offer.as_ref().is_some_and(|o| live && Some(o.0) == self.page_browser().map(|b| b.identifier()) && o.4.elapsed() < Duration::from_secs(180))
-            || vault::origin_of(&cur.url).is_some_and(|o| live && cur.login && self.save_offer.is_none() && match &self.vault_has {
-                Some(has) => has.iter().any(|(s, _)| vault::same_site(s, &o)),
-                None => vault::exists(),
-            })
-            || (live && self.page_browser().is_some_and(|b| (b.zoom_level() - 1.).abs() > 0.01));
+            || (self.finding && live);
         let bar_k = self.motion.glide("bar", 0, if bar { 1. } else { 0. }, motion::SLIDE);
         if BAR.replace(bar_k) != bar_k { self.sync_size(window); }
-        let toolbar = div().h(px(TOOLBAR - INSET)).flex().items_center().gap_1p5().px_3().pl(px(12. + if self.top_tabs { 0. } else { 100. * p })).when(!self.top_tabs, |d| d.border_b_1().border_color(ui::hairline()))
-            .children(navs_bar)
-            .child(div().flex_1().ml_2().flex().items_center().gap_2().text_sm().text_color(ui::text())
-                .child(icon("search", ui::muted()))
-                .child(if self.settings.is_some() { div().flex_1().text_color(ui::muted()).child("Settings").into_any_element() }
-                    else { div().flex_1().child(Input::new(&self.addr).appearance(false)).into_any_element() }))
-            .when(self.finding && live, |d| d.child(div().id("find").w(px(240.)).h(px(30.)).pl_2p5().pr_1().rounded(px(ui::R_SM)).bg(ui::hover())
-                .flex().items_center().gap_1p5().text_sm().text_color(ui::text())
-                .capture_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| if e.keystroke.key == "escape" { cx.stop_propagation(); v.close_find(window, cx) }))
-                .child(div().flex_1().child(Input::new(&self.find).appearance(false)))
-                .when(!web::found(), |d| d.child(div().flex_none().text_xs().text_color(ui::muted()).child("No matches")))
-                .child(div().id("find-x").flex_none().square(22.)
-                    .hover(|d| d.bg(ui::hover_strong())).child(icon("x", ui::muted()))
-                    .on_click(cx.listener(|v, _, window, cx| v.close_find(window, cx))))))
+        // Open Maev, Save login, Sign in from vault: in the toolbar, or with tabs on top in the tab row (they don't open the address bar).
+        let offers = div().flex().flex_none().items_center().gap_1p5()
             .when_some(self.agent_tab().filter(|_| self.chat.is_none() && self.settings.is_none()), |d, k| {
                 let t = self.tasks[k].clone();
                 let running = t.state().running;
@@ -1711,7 +1690,23 @@ impl gpui_kit::Render for Maev {
                 d.child(div().id("sign-in").h(px(30.)).pl_2().pr_3().rounded_full().bg(ui::hover()).flex().items_center().gap_1p5().text_sm().text_color(ui::text())
                     .cursor_pointer().hover(|d| d.bg(ui::hover_strong())).child(icon("key-round", ui::accent())).child(label)
                     .on_click(cx.listener(|v, e: &ClickEvent, window, cx| v.sign_in(e.position(), window, cx))))
-            })
+            });
+        let (offers_bar, offers_strip) = if self.top_tabs { (None, Some(offers)) } else { (Some(offers), None) };
+        let toolbar = div().h(px(TOOLBAR - INSET)).flex().items_center().gap_1p5().px_3().pl(px(12. + if self.top_tabs { 0. } else { 100. * p })).when(!self.top_tabs, |d| d.border_b_1().border_color(ui::hairline()))
+            .children(navs_bar)
+            .child(div().flex_1().ml_2().flex().items_center().gap_2().text_sm().text_color(ui::text())
+                .child(icon("search", ui::muted()))
+                .child(if self.settings.is_some() { div().flex_1().text_color(ui::muted()).child("Settings").into_any_element() }
+                    else { div().flex_1().child(Input::new(&self.addr).appearance(false)).into_any_element() }))
+            .when(self.finding && live, |d| d.child(div().id("find").w(px(240.)).h(px(30.)).pl_2p5().pr_1().rounded(px(ui::R_SM)).bg(ui::hover())
+                .flex().items_center().gap_1p5().text_sm().text_color(ui::text())
+                .capture_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| if e.keystroke.key == "escape" { cx.stop_propagation(); v.close_find(window, cx) }))
+                .child(div().flex_1().child(Input::new(&self.find).appearance(false)))
+                .when(!web::found(), |d| d.child(div().flex_none().text_xs().text_color(ui::muted()).child("No matches")))
+                .child(div().id("find-x").flex_none().square(22.)
+                    .hover(|d| d.bg(ui::hover_strong())).child(icon("x", ui::muted()))
+                    .on_click(cx.listener(|v, _, window, cx| v.close_find(window, cx))))))
+            .children(offers_bar)
             .when_some(self.page_browser().map(|b| b.zoom_level()).filter(|z| live && (z - 1.).abs() > 0.01), |d, z| d
                 .child(div().id("zoom").h(px(26.)).px_2().rounded(px(ui::R_SM)).bg(ui::hover()).flex().items_center().text_xs().text_color(ui::text())
                     .cursor_pointer().hover(|d| d.bg(ui::hover_strong())).child(format!("{:.0}%", z * 100.))
@@ -1719,6 +1714,8 @@ impl gpui_kit::Render for Maev {
             .children(tools_bar);
         // Tabs on top: in the window's title bar, above the card. The open tab reaches 1 px into the card,
         // covering its top edge, so the two read as one shape. Drawn after the card so it paints over it.
+        let zoom_on = self.top_tabs && live && self.zoomed.is_some_and(|t| t.elapsed() < ZOOM_HOLD);
+        let zoom_k = self.page_browser().map(|b| (b.zoom_level(), self.motion.to("zoom", 0, if zoom_on { 1. } else { 0. }, motion::FAST)));
         let strip = div().absolute().top_0().left_0().right_0().pr_2().h(px(STRIP + 1.)).flex().items_end().gap_1().pl(px((if self.top_tabs { 86. } else { 120. } * p).max(WIN_R.get() + 30.)))
             .children(navs_strip.map(|n| n.mb(px(2.))))
             .child(div().id("strip-search").square(30.).mb(px(2.)).mr_1().flex_none().cursor_pointer().hover(|d| d.bg(ui::hover_strong()))
@@ -1730,28 +1727,13 @@ impl gpui_kit::Render for Maev {
                 .on_click(cx.listener(|v, _, window, cx| v.new_tab(window, cx))))
             // The rest of the bar moves the window.
             .child(div().id("strip-drag").flex_1().h_full().on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move()))
+            .when_some(zoom_k.filter(|(_, k)| *k > 0.01), |d, (z, k)| d
+                .child(div().id("strip-zoom").h(px(26.)).mb(px(4.)).mr_1().px_2().flex_none().rounded(px(ui::R_SM)).bg(ui::hover()).opacity(k)
+                    .flex().items_center().text_xs().text_color(ui::text()).cursor_pointer().hover(|d| d.bg(ui::hover_strong()))
+                    .child(format!("{:.0}%", z * 100.))
+                    .on_click(cx.listener(|v, _, _, cx| { if let Some(b) = v.page_browser() { b.zoom(0); } v.zoomed = Some(Instant::now()); cx.notify(); }))))
+            .children(offers_strip.map(|o| o.mb(px(2.))))
             .children(tools_strip.map(|t| t.mb(px(2.))));
-        // Tabs on top: what the sidebar would list, as a row along the top of the page.
-        let pill = |on: bool, d: Stateful<Div>| d.flex().flex_none().items_center().gap_2().px_3().h(px(30.)).rounded_full().text_sm().cursor_pointer()
-            .when(on, |d| d.bg(ui::hover()).text_color(ui::text())).when(!on, |d| d.text_color(ui::muted()).hover(|d| d.bg(ui::hover())));
-        let nav = if !self.top_tabs { None }
-            else if let Some(open) = self.settings {
-                Some(div().id("top-nav").flex().gap_1().px_3().py_2().overflow_x_scroll().border_b_1().border_color(ui::hairline())
-                    .children(SECTIONS.iter().enumerate().map(|(i, (name, ic))| pill(i == open, div().id(("top-section", i)))
-                        .child(icon(ic, if i == open { ui::text() } else { ui::muted() })).child(*name)
-                        .on_click(cx.listener(move |v, _, _, cx| { v.settings = Some(i); v.cleared = [false; 3]; cx.notify(); }))))
-                    .into_any_element())
-            } else if let Some(c) = self.chat {
-                Some(div().id("top-nav").flex().gap_1().px_3().py_2().overflow_x_scroll().border_b_1().border_color(ui::hairline())
-                    .children(self.tasks.iter().enumerate().map(|(i, t)| pill(i == c, div().id(("top-agent", i)))
-                        .child(img(orb::image(t.color)).size(px(18.)))
-                        .child(t.title.clone())
-                        .when(t.state().running, |d| d.child(spin(ui::accent())))
-                        .on_click(cx.listener(move |v, _, window, cx| v.open_task(i, window, cx)))))
-                    .child(pill(false, div().id("top-new-agent")).child(icon("plus", ui::muted())).child("New agent")
-                        .on_click(cx.listener(|v, _, window, cx| v.new_agent(window, cx))))
-                    .into_any_element())
-            } else { None };
 
         // The web page itself is a native view placed over this spot (sync_size).
         let page = div().id("page").track_focus(&self.focus).w(px(w as f32)).h(px(h as f32)).relative()
@@ -1783,6 +1765,9 @@ impl gpui_kit::Render for Maev {
             if self.settings.is_none() && self.chat.is_none() { if let Some(b) = self.page_browser() { native::reveal(b.view(), motion::PAGE as f64); } }
         }
         let pe = self.motion.play("page");
+        // Settings swaps in without moving anything: the card stays put and its content fades in; on the way out
+        // the tabs and sidebar fade back in place (sk 1 → 0).
+        let sk = self.motion.to("settings", 0, if self.settings.is_some() { 1. } else { 0. }, motion::FAST);
         // While the ⌃⌥ bar is open, Maev's browser tools act on the tab you're looking at.
         // The tab Maev drives: yours while the bar is open, and for the rest of a task you started from it.
         if !self.tasks[0].state().running { self.drive_tab = if self.panel { self.cur().cloned() } else { None }; }
@@ -1800,35 +1785,42 @@ impl gpui_kit::Render for Maev {
             .relative()
             // Files dropped on Maev (not on a page, which takes its own drops): into the chat, or opened as tabs.
             .on_drop(cx.listener(|v, p: &ExternalPaths, window, cx| v.drop_files(p.paths(), window, cx)))
-            .child(div().w(px(side)).h_full().flex_none().overflow_hidden().opacity(1. - p).child(sidebar))
+            .when(self.settings.is_none(), |d| d.child(div().w(px(side)).h_full().flex_none().overflow_hidden().opacity((1. - p) * (1. - sk)).child(sidebar)))
             .child(div().flex_1().min_w_0().h_full().relative().flex().flex_col().child(
                 {
-                    let content = div().flex_1().min_h_0().w_full().flex().flex_col().opacity(pe).mt(px((1. - pe) * 18.))
+                    let content = div().flex_1().min_h_0().w_full().flex().flex_col().opacity(pe).mt(px(if self.settings.is_some() { 0. } else { (1. - pe) * 18. }))
                         .child(if self.settings.is_some() { self.settings_page(cx).into_any_element() }
                         else if let Some(t) = self.task_here() { self.task_page(t, window, cx).into_any_element() }
                         else if let Some(k) = self.agent_tab() { self.agent_page(k, window, cx).into_any_element() }
                         else if home { self.home_page(cx).into_any_element() } else { page.into_any_element() });
-                    if self.top_tabs {
+                    if self.settings.is_some() {
+                        // Settings: one layout in both modes. Tabs, toolbar and sidebar go; the card stays in the frame.
+                        // Up to the top, the traffic lights over its sidebar; corners concentric with the window's, so the frame is even all round.
+                        div().flex().flex_col().flex_1().min_h_0().mt(px(INSET)).px(px(INSET)).pb(px(INSET))
+                            .child(content.rounded(px(CARD_R.get())).bg(ui::surface()).overflow_hidden())
+                            .into_any_element()
+                    } else if self.top_tabs {
                         // Tabs on top: no toolbar; the page is a deep-cornered card set into the frame under the tab row.
-                        div().flex().flex_col().flex_1().mt(px(STRIP))
+                        div().flex().flex_col().flex_1().min_h_0().mt(px(STRIP))
                             .child({
                                 // The address row drops down (and back up) with the page under it.
                                 let k = bar_k;
                                 div().flex_none().h(px((TOOLBAR - INSET) * k)).overflow_hidden().opacity(((k - 0.4) / 0.6).clamp(0., 1.)).when(k > 0.01, |d| d.child(toolbar))
                             })
-                            .when_some(nav, |d, n| d.child(n))
                             .child(div().flex_1().min_h_0().flex().flex_col().px(px(INSET)).pb(px(INSET)).child(content.rounded(px(14.)).bg(ui::surface()).overflow_hidden()))
                             .into_any_element()
                     } else {
                         ui::bevel(div().flex().flex_col().flex_1().mt(px(INSET)).mr(px(INSET)).mb(px(INSET)).rounded(px(CARD_R.get())).bg(ui::surface()).overflow_hidden())
-                            .child(toolbar).when_some(nav, |d, n| d.child(n)).child(content).into_any_element()
+                            .child(toolbar).child(content).into_any_element()
                     }
                 },
-            ).when(self.top_tabs, |d| d.child(strip)))
+            ).when(self.top_tabs && self.settings.is_none(), |d| d.child(strip.opacity(1. - sk))))
+            .when(self.settings.is_some(), |d| d.child(div().id("settings-drag").absolute().top_0().left_0().w(px(SETTINGS_SIDE + INSET)).h(px(40.))
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())))
             // Drag strip along the top of the sidebar (the window no longer moves by its background).
             .child(div().id("drag").absolute().left_0().top_0().w(px(side.max(76.))).h(px(40.))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move()))
-            .when(!self.top_tabs, |d| d.child(div().id("toggle-sidebar").absolute().left(px(78. + (SIDEBAR - 36. - 78.) * (1. - p))).top(px(17.)).size(px(28.)).rounded(px(ui::R_SM))
+            .when(!self.top_tabs && self.settings.is_none(), |d| d.child(div().id("toggle-sidebar").absolute().left(px(78. + (SIDEBAR - 36. - 78.) * (1. - p))).top(px(17.)).size(px(28.)).rounded(px(ui::R_SM))
                 .flex().items_center().justify_center().hover(|d| d.bg(ui::hover_strong()))
                 .child(icon("panel-left", ui::muted()))
                 .on_click(cx.listener(|v, _, _, cx| {
@@ -1848,7 +1840,7 @@ impl gpui_kit::Render for Maev {
 }
 
 impl Maev {
-    /// Settings: the open section's options (the sidebar lists the sections).
+    /// Settings: its sections down the left, the open one's options on the right.
     fn settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_kit::component::{Icon, input::Input};
         let icon = |name: &str, c: Rgba| Icon::empty().path(format!("icons/{name}.svg")).size_4().text_color(c);
@@ -2093,8 +2085,20 @@ impl Maev {
                 div().flex().flex_col().gap_4().child(protect).child(c).into_any_element()
             }
         };
+        let row = || div().flex().items_center().gap_2p5().px_3().h(px(34.)).rounded(px(ui::R_MD)).text_sm().text_color(ui::text());
         div().size_full().flex()
-            .child(div().id("settings-body").flex_1().overflow_y_scroll().px_10().pt_6().pb_10().flex().flex_col().items_center()
+            .child(div().w(px(SETTINGS_SIDE)).flex_none().h_full().flex().flex_col().gap_0p5().p_3().pt(px(SETTINGS_TOP)).border_r_1().border_color(ui::hairline())
+                .child(row().id("settings-back").mb_2().text_base().hover(|d| d.bg(ui::hover()))
+                    .child(icon("chevron-left", ui::muted())).child("Settings")
+                    .on_click(cx.listener(|v, _, window, cx| { v.settings = None; v.sync_size(window); cx.notify(); })))
+                .children(SECTIONS.iter().enumerate().map(|(i, (name, ic))| {
+                    let on = i == open;
+                    let r = row().id(("section", i)).when(!on, |d| d.text_color(ui::muted()))
+                        .child(icon(ic, if on { ui::text() } else { ui::muted() })).child(*name)
+                        .on_click(cx.listener(move |v, _, _, cx| { v.settings = Some(i); v.cleared = [false; 3]; cx.notify(); }));
+                    if on { ui::bevel(r.bg(ui::card())) } else { r.hover(|d| d.bg(ui::hover())) }
+                })))
+            .child(div().id("settings-body").flex_1().overflow_y_scroll().px_10().pt(px(SETTINGS_TOP)).pb_10().flex().flex_col().items_center()
                 .child(div().w_full().max_w(px(720.)).flex().flex_col().gap_4()
                     .child(div().flex().items_center().child(div().flex_1().text_xl().text_color(ui::text()).child(SECTIONS[open].0))
                         .when(open == 1 && !self.history.is_empty(), |d| d.child(button(("clear-history", 0), "Clear history")
@@ -2105,7 +2109,7 @@ impl Maev {
     fn start_task(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         sound::play(sound::Cue::Tap);
         // New agent: the text is its job, and its first message. Otherwise the text goes to Maev.
-        let i = if std::mem::take(&mut self.creating) { self.tasks.push(runner::create(text, self.ask_first)); self.tasks.len() - 1 } else { 0 };
+        let i = 0;
         self.tasks[i].clone().send_files(text, "", &std::mem::take(&mut self.files));
         self.open_task(i, window, cx);
         self.live = 0;
@@ -2339,13 +2343,6 @@ impl Maev {
         cx.notify();
     }
 
-    /// The start page, set to make a new agent from what you type.
-    fn new_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.ask = true;
-        self.creating = true;
-        if self.home() { self.activate(self.active, window, cx) } else { self.new_tab(window, cx) }
-    }
-
     /// Deletes agent `i` (its folder goes to agents/.trash) and renumbers what pointed past it.
     fn delete_agent(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let t = self.tasks.remove(i);
@@ -2479,8 +2476,8 @@ impl Maev {
             // Your message rises from the prompt bar into place.
             runner::Step::User(t) => {
                 let e = ease(self.born.get(&(tid, k)), motion::ENTER * 1.3, &mut anim);
-                div().flex().justify_end().opacity(e).mt(px((1. - e) * 90.))
-                    .child(div().max_w(px(560.)).px_4().py_2().rounded(px(ui::R_XL)).bg(ui::hover_strong()).text_base().text_color(ui::text()).child(t.clone()))
+                div().flex().justify_end().opacity(e).mt(px(if k == 0 { 0. } else { 16. } + (1. - e) * 90.))
+                    .child(div().max_w(px(520.)).px_4().py(px(10.)).rounded(px(20.)).bg(ui::hover()).text_base().line_height(px(24.)).text_color(ui::text()).child(t.clone()))
                     .into_any_element()
             }
             runner::Step::Text(t) if narration[k] => {
@@ -2493,7 +2490,7 @@ impl Maev {
                 let shown = self.reveal.entry((tid, k)).or_insert(if self.born.contains_key(&(tid, k)) { 0. } else { len });
                 if *shown < len { *shown = (*shown + self.dt * (90f32).max((len - *shown) * 5.)).min(len); anim = true; }
                 let text: String = t.chars().take(*shown as usize).collect();
-                enter(div(), ease(self.born.get(&(tid, k)), motion::ENTER, &mut anim)).text_sm().line_height(px(23.)).text_color(ui::text())
+                enter(div(), ease(self.born.get(&(tid, k)), motion::ENTER, &mut anim)).text_base().line_height(px(26.)).text_color(ui::text())
                     .child(gpui_kit::component::text::TextView::markdown(("md", tid * 100_000 + k), text).style(md_style())).into_any_element()
             }
             runner::Step::Tool { icon: ic, label, items, done, error, kind, .. } => {
@@ -2616,8 +2613,8 @@ impl Maev {
                 .when(!strong, |d| d.child(btn("allow", "Allow", true).on_click(cx.listener(move |v, _, _, cx| { v.tasks[i].answer(true); cx.notify(); }))))
                 .child(btn("deny", "Don't allow", false).on_click(cx.listener(move |v, _, _, cx| { v.tasks[i].answer(false); cx.notify(); })))));
 
-        let column = div().id("steps").flex_1().min_w_0().overflow_y_scroll().track_scroll(&self.steps_scroll).px_10().pt_6().pb_6()
-            .child(div().w_full().max_w(px(760.)).mx_auto().flex().flex_col().gap_4()
+        let column = div().id("steps").flex_1().min_w_0().overflow_y_scroll().track_scroll(&self.steps_scroll).px_10().pt_8().pb_10()
+            .child(div().w_full().max_w(px(720.)).mx_auto().flex().flex_col().gap_4()
                 .child(div().flex().items_center().gap_2().child(img(orb::image(task.color)).size(px(22.)))
                     .child(div().flex_1().text_lg().text_color(ui::text()).child(task.title.clone()))
                     )
@@ -2688,6 +2685,11 @@ impl Maev {
             .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, cx| { v.live_drag = None; v.slide.release(); cx.notify(); }))
             .child(div().flex_1().min_h_0().flex().relative()
                 .child(column)
+                // ...and out under the top edge of the card.
+                .child(div().absolute().top_0().left_0().right_0().h(px(40.)).bg({
+                    let c: Hsla = ui::surface().into();
+                    linear_gradient(180., linear_color_stop(c, 0.), linear_color_stop(Hsla { a: 0., ..c }, 1.))
+                }))
                 // Soft fade into the reply bar instead of a hard cut (gpui has no backdrop blur).
                 .child(div().absolute().bottom_0().left_0().right_0().h(px(56.)).bg({
                     let c: Hsla = ui::surface().into();
@@ -2696,7 +2698,7 @@ impl Maev {
                 .child(div().absolute().top(px(top)).right(px(right)).when_some(live, |d, l| d.child(l)).when_some(reopen, |d, r| d.child(r))))
             .child(div().flex_none().px_10().pb_4().pt_2().flex().flex_col().items_center().gap_2()
                 .when_some(self.attached(cx), |d, c| d.child(c))
-                .child(ui::bevel(div().w_full().max_w(px(760.)).h(px(52.)).rounded_full().bg(ui::card()).flex().items_center().gap_3().pl_5().pr(px(8.)))
+                .child(ui::bevel(div().w_full().max_w(px(720.)).h(px(52.)).rounded_full().bg(ui::card()).flex().items_center().gap_3().pl_5().pr(px(8.)))
                     .child(div().flex_1().text_sm().child(Input::new(&self.reply).appearance(false)))
                     .when_some(meter, |d, m| d.child(m))
                     .child(self.picker(true, cx))
@@ -2721,22 +2723,15 @@ impl Maev {
         div().size_full().flex().flex_col().items_center().justify_center().px_10().pb(px(96.))
             .child(img(orb::flat(if ui::dark() { 0x3A3A3F } else { 0xD1D1D6 })).size(px(80.)))
             .child(div().h(px(56.)))
-            .when(self.creating, |d| d.child(div().w_full().max_w(px(760.)).mb_3().px_6().flex().items_center().gap_2().text_sm().text_color(ui::muted())
-                .child(icon("plus", ui::accent())).child(div().flex_1().child("New agent: describe the job it should do. The first line becomes its name."))
-                .child(div().id("cancel-agent").cursor_pointer().hover(|d| d.text_color(ui::text())).child("Cancel")
-                    .on_click(cx.listener(|v, _, _, cx| { v.creating = false; cx.notify(); })))))
             .when(self.ask, |d| d.when_some(self.attached(cx), |d, c| d.child(div().w_full().max_w(px(760.)).mb_3().child(c))))
             .child(ui::bevel(div().w_full().max_w(px(760.)).h(px(60.)).rounded_full().bg(ui::card()).flex().items_center().pl_6().pr(px(6.)))
                 .child(div().flex_1().text_base().child(Input::new(&self.input).appearance(false)))
                 .child(div().relative().flex().items_center().p(px(3.)).rounded_full().bg(ui::hover())
                     .child(ui::bevel(div().absolute().top(px(3.)).left(px(3. + self.motion.to("mode-pill", 0, if self.ask { 84. } else { 0. }, motion::SLIDE)))
                         .w(px(84.)).h(px(34.)).rounded_full().bg(ui::card())))
-                    .child(seg("mode-search", "Search", !self.ask).on_click(cx.listener(|v, _, _, cx| { v.ask = false; v.creating = false; cx.notify(); })))
+                    .child(seg("mode-search", "Search", !self.ask).on_click(cx.listener(|v, _, _, cx| { v.ask = false; cx.notify(); })))
                     .child(seg("mode-ask", "Ask", self.ask).on_click(cx.listener(|v, _, _, cx| { v.ask = true; cx.notify(); })))))
             .child(div().w_full().max_w(px(730.)).mt_4().flex().items_center().gap_5()
-                .child(div().id("home-new-agent").flex().items_center().gap_1p5().text_sm().text_color(ui::muted()).cursor_pointer()
-                    .hover(|d| d.text_color(ui::text())).child(icon("plus", ui::muted())).child("New agent")
-                    .on_click(cx.listener(|v, _, window, cx| v.new_agent(window, cx))))
                 .child({
                     let c = if self.ask_first { ui::accent() } else { ui::muted() };
                     let (a, b) = (self.toggle.thumb.pos, self.toggle.drop.pos);
